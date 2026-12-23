@@ -1,0 +1,346 @@
+"""
+Tomato Live — Async Load Simulator (G2)
+
+Simulates moving riders pinging GPS every 5 seconds while concurrently creating,
+paying (HMAC-SHA256 webhook), preparing, dispatching, accepting, delivering orders,
+and verifying zero double assignments, capacity compliance, and live SSE delivery.
+
+Usage:
+    python scripts/simulate.py --base-url http://localhost:8000 --orders 300 --riders 100 --duration 120
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import random
+import time
+import uuid
+from collections import Counter
+
+import httpx
+
+
+def sign_webhook(body_bytes: bytes, secret: str) -> str:
+    ts = int(time.time())
+    sig = hmac.new(
+        secret.encode("utf-8"),
+        f"{ts}.".encode("utf-8") + body_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+    return f"t={ts},v1={sig}"
+
+
+async def rider_ping_loop(
+    client: httpx.AsyncClient,
+    rider: dict,
+    base_lat: float,
+    base_lng: float,
+    stop_event: asyncio.Event,
+    metrics: dict,
+) -> None:
+    lat = base_lat + random.uniform(-0.015, 0.015)
+    lng = base_lng + random.uniform(-0.015, 0.015)
+    headers = {"Authorization": f"Bearer {rider['token']}"}
+
+    while not stop_event.is_set():
+        lat += random.uniform(-0.0008, 0.0008)
+        lng += random.uniform(-0.0008, 0.0008)
+        try:
+            resp = await client.post(
+                f"/api/riders/{rider['id']}/location",
+                json={"lat": round(lat, 6), "lng": round(lng, 6)},
+                headers=headers,
+            )
+            if resp.status_code == 200:
+                metrics["pings_ok"] += 1
+            else:
+                metrics["pings_err"] += 1
+        except Exception:
+            metrics["pings_err"] += 1
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def rider_offer_loop(
+    client: httpx.AsyncClient,
+    rider: dict,
+    stop_event: asyncio.Event,
+    assigned_orders: dict[str, str],
+    rider_active_counts: Counter,
+    metrics: dict,
+    lock: asyncio.Lock,
+) -> None:
+    headers = {"Authorization": f"Bearer {rider['token']}"}
+    while not stop_event.is_set():
+        try:
+            resp = await client.get(f"/api/riders/{rider['id']}/offers", headers=headers)
+            if resp.status_code == 200:
+                offers = resp.json().get("offers", [])
+                for off in offers:
+                    acc = await client.post(
+                        f"/api/riders/{rider['id']}/offers/{off['offer_id']}/accept",
+                        headers=headers,
+                    )
+                    if acc.status_code == 200:
+                        data = acc.json()
+                        oid = data["order_id"]
+                        async with lock:
+                            if oid in assigned_orders:
+                                metrics["double_assignments"] += 1
+                            assigned_orders[oid] = rider["id"]
+                            rider_active_counts[rider["id"]] += 1
+                            if data.get("active_order_count", 0) > rider["capacity"]:
+                                metrics["capacity_overflows"] += 1
+                        metrics["offers_accepted"] += 1
+
+                        # Simulate pickup & delivery quickly to free capacity
+                        await asyncio.sleep(random.uniform(0.3, 1.0))
+                        await client.post(
+                            f"/api/orders/{oid}/status",
+                            json={"status": "PICKED_UP"},
+                            headers=headers,
+                        )
+                        await asyncio.sleep(random.uniform(0.3, 1.0))
+                        d_resp = await client.post(
+                            f"/api/orders/{oid}/status",
+                            json={"status": "DELIVERED"},
+                            headers=headers,
+                        )
+                        if d_resp.status_code == 200:
+                            metrics["orders_delivered"] += 1
+                            async with lock:
+                                rider_active_counts[rider["id"]] = max(
+                                    0, rider_active_counts[rider["id"]] - 1
+                                )
+                    elif acc.status_code == 409:
+                        metrics["offer_conflicts_409"] += 1
+        except Exception:
+            pass
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=0.6)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def sse_probe(
+    client: httpx.AsyncClient,
+    order_id: str,
+    customer_token: str,
+    metrics: dict,
+) -> None:
+    try:
+        async with client.stream(
+            "GET",
+            f"/api/orders/{order_id}/track",
+            params={"token": customer_token},
+            timeout=15.0,
+        ) as resp:
+            if resp.status_code != 200:
+                return
+            async for line in resp.aiter_lines():
+                if line.startswith("event: "):
+                    metrics["sse_events"] += 1
+                if metrics["sse_events"] >= 10:
+                    return
+    except Exception:
+        pass
+
+
+async def run_simulation(args: argparse.Namespace) -> None:
+    base_lat = args.lat
+    base_lng = args.lng
+    webhook_secret = args.webhook_secret or os.environ.get("PAYMENT_WEBHOOK_SECRET", "")
+    if not webhook_secret:
+        raise SystemExit(
+            "ERROR: Pass --webhook-secret or set PAYMENT_WEBHOOK_SECRET env var."
+        )
+
+    metrics = {
+        "orders_created": 0,
+        "orders_paid": 0,
+        "orders_ready": 0,
+        "orders_delivered": 0,
+        "pings_ok": 0,
+        "pings_err": 0,
+        "offers_accepted": 0,
+        "offer_conflicts_409": 0,
+        "double_assignments": 0,
+        "capacity_overflows": 0,
+        "sse_events": 0,
+        "dispatch_latencies_ms": [],
+    }
+    assigned_orders: dict[str, str] = {}
+    rider_active_counts: Counter = Counter()
+    lock = asyncio.Lock()
+    stop_event = asyncio.Event()
+
+    limits = httpx.Limits(max_connections=300, max_keepalive_connections=150)
+    async with httpx.AsyncClient(base_url=args.base_url, limits=limits, timeout=30.0) as client:
+        print(
+            f"[sim] Provisioning {args.riders} riders, {args.restaurants} restaurants, "
+            f"{args.customers} customers near ({base_lat}, {base_lng})..."
+        )
+        act = await client.post(
+            "/api/eval/actors",
+            json={
+                "riders": args.riders,
+                "restaurants": args.restaurants,
+                "customers": args.customers,
+                "near": {"lat": base_lat, "lng": base_lng},
+                "rider_capacity": args.capacity,
+            },
+        )
+        act.raise_for_status()
+        actors = act.json()
+        riders = actors["riders"]
+        restaurants = actors["restaurants"]
+        customers = actors["customers"]
+
+        # Start rider ping and offer polling loops
+        bg_tasks = [
+            asyncio.create_task(
+                rider_ping_loop(client, r, base_lat, base_lng, stop_event, metrics)
+            )
+            for r in riders
+        ]
+        bg_tasks.extend(
+            asyncio.create_task(
+                rider_offer_loop(
+                    client, r, stop_event, assigned_orders, rider_active_counts, metrics, lock
+                )
+            )
+            for r in riders
+        )
+
+        # Create -> Pay -> Accept -> Ready orders spread across duration
+        start = time.monotonic()
+        interval = max(0.01, (args.duration * 0.6) / max(1, args.orders))
+
+        async def submit_order(idx: int) -> None:
+            cust = customers[idx % len(customers)]
+            rest = restaurants[idx % len(restaurants)]
+            c_headers = {
+                "Authorization": f"Bearer {cust['token']}",
+                "Idempotency-Key": f"sim-{uuid.uuid4().hex}",
+            }
+            r_headers = {"Authorization": f"Bearer {rest['token']}"}
+
+            o_resp = await client.post(
+                "/api/orders",
+                json={
+                    "restaurant_id": rest["id"],
+                    "items": [{"name": "Margherita Pizza", "quantity": 1, "unit_price": 14.5}],
+                    "delivery_location": {
+                        "lat": round(base_lat + random.uniform(-0.02, 0.02), 6),
+                        "lng": round(base_lng + random.uniform(-0.02, 0.02), 6),
+                    },
+                },
+                headers=c_headers,
+            )
+            if o_resp.status_code not in (200, 201):
+                return
+            order = o_resp.json()
+            oid = order["id"]
+            metrics["orders_created"] += 1
+
+            # Sample SSE tracking on first 5 orders
+            if idx < 5:
+                asyncio.create_task(sse_probe(client, oid, cust["token"], metrics))
+
+            # Signed payment webhook
+            raw_wh = json.dumps(
+                {
+                    "id": f"evt_sim_{uuid.uuid4().hex}",
+                    "type": "payment.succeeded",
+                    "data": {"order_id": oid, "amount": order["total"]},
+                }
+            ).encode("utf-8")
+            wh_resp = await client.post(
+                "/api/payments/webhook",
+                content=raw_wh,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Signature": sign_webhook(raw_wh, webhook_secret),
+                },
+            )
+            if wh_resp.status_code == 200:
+                metrics["orders_paid"] += 1
+
+            # ACCEPTED -> READY (triggers async Celery dispatch)
+            t0 = time.monotonic()
+            await client.post(
+                f"/api/orders/{oid}/status",
+                json={"status": "ACCEPTED"},
+                headers=r_headers,
+            )
+            rd = await client.post(
+                f"/api/orders/{oid}/status",
+                json={"status": "READY"},
+                headers=r_headers,
+            )
+            if rd.status_code == 200:
+                metrics["orders_ready"] += 1
+                metrics["dispatch_latencies_ms"].append(round((time.monotonic() - t0) * 1000, 1))
+
+        order_tasks: list[asyncio.Task] = []
+        for i in range(args.orders):
+            order_tasks.append(asyncio.create_task(submit_order(i)))
+            await asyncio.sleep(interval)
+
+        await asyncio.gather(*order_tasks, return_exceptions=True)
+
+        # Wait remaining time for riders to finish accepting/delivering
+        remaining = max(5.0, args.duration - (time.monotonic() - start))
+        print(f"[sim] All {args.orders} orders submitted. Waiting up to {remaining:.1f}s for dispatch...")
+        deadline = time.monotonic() + remaining
+        while time.monotonic() < deadline and metrics["orders_delivered"] < metrics["orders_ready"]:
+            await asyncio.sleep(1.0)
+
+        stop_event.set()
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+    latencies = sorted(metrics["dispatch_latencies_ms"])
+    p50 = latencies[len(latencies) // 2] if latencies else 0
+    p95 = latencies[int(len(latencies) * 0.95)] if latencies else 0
+
+    print("\n=== Tomato Live Simulation Report ===")
+    print(f"Orders created / paid / ready / delivered: "
+          f"{metrics['orders_created']} / {metrics['orders_paid']} / "
+          f"{metrics['orders_ready']} / {metrics['orders_delivered']}")
+    print(f"Rider GPS pings OK / ERR: {metrics['pings_ok']} / {metrics['pings_err']}")
+    print(f"Offers accepted / 409 conflicts: {metrics['offers_accepted']} / {metrics['offer_conflicts_409']}")
+    print(f"SSE events received (sampled): {metrics['sse_events']}")
+    print(f"Dispatch enqueue latency p50 / p95: {p50} ms / {p95} ms")
+    print(f"Double assignments: {metrics['double_assignments']}")
+    print(f"Capacity overflows: {metrics['capacity_overflows']}")
+
+    if metrics["double_assignments"] > 0 or metrics["capacity_overflows"] > 0:
+        raise SystemExit(1)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Tomato Live async load simulator")
+    parser.add_argument("--base-url", default="http://localhost:8000")
+    parser.add_argument("--orders", type=int, default=200)
+    parser.add_argument("--riders", type=int, default=100)
+    parser.add_argument("--restaurants", type=int, default=10)
+    parser.add_argument("--customers", type=int, default=20)
+    parser.add_argument("--capacity", type=int, default=2)
+    parser.add_argument("--duration", type=int, default=120)
+    parser.add_argument("--lat", type=float, default=12.9716)
+    parser.add_argument("--lng", type=float, default=77.5946)
+    parser.add_argument("--webhook-secret", default="")
+    asyncio.run(run_simulation(parser.parse_args()))
+
+
+if __name__ == "__main__":
+    main()
