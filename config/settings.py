@@ -118,8 +118,15 @@ def _build_database_config() -> dict:
                 "PASSWORD": parsed.password or "",
                 "HOST": parsed.hostname or "localhost",
                 "PORT": str(parsed.port or 5432),
-                "CONN_MAX_AGE": _env_int("DB_CONN_MAX_AGE", 60),
+                "CONN_MAX_AGE": 0,
                 "CONN_HEALTH_CHECKS": True,
+                "OPTIONS": {
+                    "pool": {
+                        "min_size": _env_int("DB_POOL_MIN_SIZE", 2),
+                        "max_size": _env_int("DB_POOL_MAX_SIZE", 20),
+                        "timeout": _env_int("DB_POOL_TIMEOUT", 15),
+                    }
+                },
             }
         if parsed.scheme == "sqlite":
             return {
@@ -133,8 +140,15 @@ def _build_database_config() -> dict:
         "PASSWORD": os.environ.get("POSTGRES_PASSWORD", ""),
         "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
         "PORT": os.environ.get("POSTGRES_PORT", "5432"),
-        "CONN_MAX_AGE": _env_int("DB_CONN_MAX_AGE", 60),
+        "CONN_MAX_AGE": 0,
         "CONN_HEALTH_CHECKS": True,
+        "OPTIONS": {
+            "pool": {
+                "min_size": _env_int("DB_POOL_MIN_SIZE", 2),
+                "max_size": _env_int("DB_POOL_MAX_SIZE", 20),
+                "timeout": _env_int("DB_POOL_TIMEOUT", 15),
+            }
+        },
     }
 
 

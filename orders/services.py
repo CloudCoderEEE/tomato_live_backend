@@ -10,7 +10,12 @@ from django.utils import timezone
 from accounts.models import RestaurantProfile, RiderProfile
 from core.exceptions import APIError
 from core.geo import calculate_eta_seconds, compute_surge_multiplier
-from core.redis_client import RedisKeys, get_redis, publish_tracking_event
+from core.redis_client import (
+    ACTIVE_ORDER_CACHE_TTL_SECONDS,
+    RedisKeys,
+    get_redis,
+    publish_tracking_event,
+)
 from orders.models import Order, OrderEvent, OrderStatus, PaymentStatus
 from orders.schemas import OrderCreateIn
 from orders.state_machine import validate_order_transition
@@ -352,16 +357,58 @@ def transition_order_status(
 
             transaction.on_commit(_on_ready_commit)
 
-        elif next_status in (OrderStatus.PICKED_UP, OrderStatus.DELIVERED, OrderStatus.CANCELLED):
+        elif next_status == OrderStatus.PICKED_UP:
             oid = str(order.id)
+            rid = str(order.rider_id) if order.rider_id else None
+            rest_lat, rest_lng = order.restaurant.lat, order.restaurant.lng
+            dropoff_lat, dropoff_lng = order.dropoff_lat, order.dropoff_lng
+            now_iso = now.isoformat()
 
-            def _remove_ready_geo() -> None:
+            def _on_picked_up_commit() -> None:
                 try:
-                    get_redis().zrem(RedisKeys.READY_ORDERS_GEO, oid)
+                    pipe = get_redis().pipeline()
+                    pipe.zrem(RedisKeys.READY_ORDERS_GEO, oid)
+                    if rid:
+                        active_orders_key = RedisKeys.rider_active_orders(rid)
+                        pipe.sadd(active_orders_key, oid)
+                        pipe.expire(active_orders_key, ACTIVE_ORDER_CACHE_TTL_SECONDS)
+                        order_coords_key = RedisKeys.order_coords(oid)
+                        pipe.hset(
+                            order_coords_key,
+                            mapping={
+                                "status": OrderStatus.PICKED_UP,
+                                "restaurant_lat": str(rest_lat),
+                                "restaurant_lng": str(rest_lng),
+                                "dropoff_lat": str(dropoff_lat),
+                                "dropoff_lng": str(dropoff_lng),
+                                "rider_id": rid,
+                                "eta_seconds": str(eta),
+                                "updated_at": now_iso,
+                            },
+                        )
+                        pipe.expire(order_coords_key, ACTIVE_ORDER_CACHE_TTL_SECONDS)
+                    pipe.execute()
                 except Exception:
                     pass
 
-            transaction.on_commit(_remove_ready_geo)
+            transaction.on_commit(_on_picked_up_commit)
+
+        elif next_status in (OrderStatus.DELIVERED, OrderStatus.CANCELLED):
+            oid = str(order.id)
+            release_rid = str(rider_id_for_release) if rider_id_for_release is not None else None
+
+            def _remove_active_order_cache() -> None:
+                try:
+                    pipe = get_redis().pipeline()
+                    pipe.zrem(RedisKeys.READY_ORDERS_GEO, oid)
+                    if release_rid:
+                        pipe.srem(RedisKeys.rider_active_orders(release_rid), oid)
+                    pipe.delete(RedisKeys.order_coords(oid))
+                    pipe.execute()
+                except Exception:
+                    pass
+
+            transaction.on_commit(_remove_active_order_cache)
 
         serialized = serialize_order(
             order,

@@ -13,7 +13,12 @@ from core.geo import (
     calculate_eta_seconds,
     compute_surge_multiplier,
 )
-from core.redis_client import RedisKeys, get_redis, publish_tracking_event
+from core.redis_client import (
+    ACTIVE_ORDER_CACHE_TTL_SECONDS,
+    RedisKeys,
+    get_redis,
+    publish_tracking_event,
+)
 from dispatch.models import OfferStatus, OrderOffer
 from orders.models import Order, OrderEvent, OrderStatus
 from orders.services import get_rider_live_location
@@ -438,10 +443,35 @@ def accept_offer(rider_id: str, offer_id: str) -> dict[str, Any]:
             rid = str(rider.id)
             batched = offer.batched
             now_iso = now.isoformat()
+            rest_lat = order.restaurant.lat
+            rest_lng = order.restaurant.lng
+            dropoff_lat = order.dropoff_lat
+            dropoff_lng = order.dropoff_lng
 
             def _after_accept() -> None:
                 try:
-                    get_redis().zrem(RedisKeys.READY_ORDERS_GEO, oid)
+                    r = get_redis()
+                    pipe = r.pipeline()
+                    pipe.zrem(RedisKeys.READY_ORDERS_GEO, oid)
+                    active_orders_key = RedisKeys.rider_active_orders(rid)
+                    pipe.sadd(active_orders_key, oid)
+                    pipe.expire(active_orders_key, ACTIVE_ORDER_CACHE_TTL_SECONDS)
+                    order_coords_key = RedisKeys.order_coords(oid)
+                    pipe.hset(
+                        order_coords_key,
+                        mapping={
+                            "status": OrderStatus.READY,
+                            "restaurant_lat": str(rest_lat),
+                            "restaurant_lng": str(rest_lng),
+                            "dropoff_lat": str(dropoff_lat),
+                            "dropoff_lng": str(dropoff_lng),
+                            "rider_id": rid,
+                            "eta_seconds": str(eta_seconds),
+                            "updated_at": now_iso,
+                        },
+                    )
+                    pipe.expire(order_coords_key, ACTIVE_ORDER_CACHE_TTL_SECONDS)
+                    pipe.execute()
                 except Exception:
                     pass
                 publish_tracking_event(

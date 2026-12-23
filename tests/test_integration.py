@@ -25,8 +25,10 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
-from django.db import close_old_connections
+from django.db import close_old_connections, connections
 from django.test import Client
+from django.test.utils import CaptureQueriesContext
+from django.db import connection
 from django.utils import timezone
 
 from accounts.models import RiderProfile
@@ -111,17 +113,20 @@ def test_idempotent_order_creation_and_concurrent_replay(
 
     def make_request(_):
         close_old_connections()
-        c = Client()
-        return json_post(
-            c,
-            "/api/orders",
-            {
-                "restaurant_id": rest_id,
-                "items": [{"name": "Pasta", "quantity": 2, "unit_price": 12.5}],
-                "delivery_location": {"lat": 12.98, "lng": 77.60},
-            },
-            headers={"Authorization": f"Bearer {cust_token}", "Idempotency-Key": idem_key},
-        )
+        try:
+            c = Client()
+            return json_post(
+                c,
+                "/api/orders",
+                {
+                    "restaurant_id": rest_id,
+                    "items": [{"name": "Pasta", "quantity": 2, "unit_price": 12.5}],
+                    "delivery_location": {"lat": 12.98, "lng": 77.60},
+                },
+                headers={"Authorization": f"Bearer {cust_token}", "Idempotency-Key": idem_key},
+            )
+        finally:
+            connections.close_all()
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         responses = list(pool.map(make_request, range(6)))
@@ -282,6 +287,8 @@ def test_parallel_offer_accept_zero_double_assignment_and_capacity(
             return ("ok", accept_offer(riders[idx]["id"], str(offers[idx].id)))
         except APIError as exc:
             return ("err", exc.status_code)
+        finally:
+            connections.close_all()
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         outcomes = list(pool.map(try_accept, range(5)))
@@ -327,6 +334,8 @@ def test_parallel_offer_accept_zero_double_assignment_and_capacity(
             return ("ok", accept_offer(solo_rider_id, str(off.id)))
         except APIError as exc:
             return ("err", exc.code)
+        finally:
+            connections.close_all()
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         cap_outcomes = list(pool.map(try_cap_accept, cap_offers))
@@ -451,3 +460,126 @@ def test_rider_offline_expiry_and_geo_dispatch(api_client: Client, eval_enabled)
     with patch("dispatch.tasks.dispatch_order.apply_async"):
         res = run_dispatch_order(str(order.id))
         assert res["action"] == "requeued_no_riders"
+
+
+@pytest.mark.skipif(not is_redis_available(), reason="Redis is not running locally")
+def test_rider_location_hot_path_zero_db_and_active_order_cache(api_client: Client, eval_enabled):
+    from core.auth import decode_jwt_token
+
+    actors = _create_actors(api_client, riders=1, restaurants=1, customers=1, capacity=2)
+    rider = actors["riders"][0]
+    rest_id = actors["restaurants"][0]["id"]
+    cust_id = actors["customers"][0]["id"]
+
+    # Rider JWT includes signed rider_id claim alongside sub, role, actor_id
+    claims = decode_jwt_token(rider["token"])
+    assert claims["role"] == "rider"
+    assert claims["rider_id"] == rider["id"]
+    assert claims["actor_id"] == rider["id"]
+    assert "sub" in claims
+
+    order = Order.objects.create(
+        customer_id=cust_id,
+        restaurant_id=rest_id,
+        idempotency_key=f"hotpath-{uuid.uuid4().hex}",
+        status=OrderStatus.READY,
+        payment_status=PaymentStatus.PAID,
+        total=25.00,
+        dropoff_lat=12.985,
+        dropoff_lng=77.610,
+        ready_at=timezone.now(),
+    )
+    offer = OrderOffer.objects.create(
+        order=order,
+        rider_id=rider["id"],
+        status=OfferStatus.PENDING,
+        expires_at=timezone.now() + timedelta(seconds=30),
+    )
+
+    # Accepting offer populates rider:active_orders:<rider_id> and order:coords:<order_id>
+    accept_offer(rider["id"], str(offer.id))
+    r = get_redis()
+    assert r.sismember(RedisKeys.rider_active_orders(rider["id"]), str(order.id))
+    coords = r.hgetall(RedisKeys.order_coords(str(order.id)))
+    assert coords["status"] == OrderStatus.READY
+    assert "restaurant_lat" in coords and "dropoff_lat" in coords
+
+    # Subscribe to Pub/Sub channel before sending GPS ping
+    pubsub = r.pubsub(ignore_subscribe_messages=True)
+    pubsub.subscribe(RedisKeys.order_track_channel(str(order.id)))
+    try:
+        # Location ping executes with ZERO database queries
+        with CaptureQueriesContext(connection) as queries:
+            resp = json_post(
+                api_client,
+                f"/api/riders/{rider['id']}/location",
+                {"lat": 12.975, "lng": 77.598},
+                headers={"Authorization": f"Bearer {rider['token']}"},
+            )
+        assert resp.status_code == 200, resp.content
+        assert len(queries) == 0, f"Expected 0 DB queries, got {len(queries)}: {queries.captured_queries}"
+        body = resp.json()
+        assert body["active_orders_notified"] == 1
+
+        # Verify Pub/Sub received location_update and eta_update
+        received_types = set()
+        deadline = time.time() + 2.0
+        while len(received_types) < 2 and time.time() < deadline:
+            msg = pubsub.get_message(timeout=0.2)
+            if msg and msg.get("type") == "message":
+                received_types.add(json.loads(msg["data"])["type"])
+        assert received_types == {"location_update", "eta_update"}
+    finally:
+        pubsub.unsubscribe()
+        pubsub.close()
+
+    # Transition to PICKED_UP updates cached status in Redis
+    picked_resp = json_post(
+        api_client,
+        f"/api/orders/{order.id}/status",
+        {"status": "PICKED_UP"},
+        headers={"Authorization": f"Bearer {rider['token']}"},
+    )
+    assert picked_resp.status_code == 200
+    assert r.hget(RedisKeys.order_coords(str(order.id)), "status") == OrderStatus.PICKED_UP
+
+    # Transition to DELIVERED removes order from active set and deletes cached coords
+    deliv_resp = json_post(
+        api_client,
+        f"/api/orders/{order.id}/status",
+        {"status": "DELIVERED"},
+        headers={"Authorization": f"Bearer {rider['token']}"},
+    )
+    assert deliv_resp.status_code == 200
+    assert not r.sismember(RedisKeys.rider_active_orders(rider["id"]), str(order.id))
+    assert not r.exists(RedisKeys.order_coords(str(order.id)))
+
+    # Transition to CANCELLED also cleans up active set and cached coords
+    order2 = Order.objects.create(
+        customer_id=cust_id,
+        restaurant_id=rest_id,
+        idempotency_key=f"cancel-{uuid.uuid4().hex}",
+        status=OrderStatus.READY,
+        payment_status=PaymentStatus.PAID,
+        total=18.00,
+        dropoff_lat=12.982,
+        dropoff_lng=77.605,
+        ready_at=timezone.now(),
+    )
+    offer2 = OrderOffer.objects.create(
+        order=order2,
+        rider_id=rider["id"],
+        status=OfferStatus.PENDING,
+        expires_at=timezone.now() + timedelta(seconds=30),
+    )
+    accept_offer(rider["id"], str(offer2.id))
+    assert r.sismember(RedisKeys.rider_active_orders(rider["id"]), str(order2.id))
+    cancel_resp = json_post(
+        api_client,
+        f"/api/orders/{order2.id}/status",
+        {"status": "CANCELLED", "reason": "Rider issue"},
+        headers={"Authorization": f"Bearer {actors['restaurants'][0]['token']}"},
+    )
+    assert cancel_resp.status_code == 200
+    assert not r.sismember(RedisKeys.rider_active_orders(rider["id"]), str(order2.id))
+    assert not r.exists(RedisKeys.order_coords(str(order2.id)))

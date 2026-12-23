@@ -1,6 +1,6 @@
 from django.db import transaction
 from django.http import HttpRequest
-from ninja import Router
+from ninja import Router, Status
 
 from accounts.models import RestaurantProfile, RiderProfile, User, UserRole
 from accounts.schemas import AuthOut, LoginIn, RegisterIn
@@ -44,7 +44,7 @@ def register(request: HttpRequest, payload: RegisterIn):
             actor_id = str(rider.id)
 
     token = create_jwt_token(str(user.id), user.role, user.email, actor_id=actor_id)
-    return 201, {
+    return Status(201, {
         "token": token,
         "user": {
             "id": str(user.id),
@@ -53,7 +53,7 @@ def register(request: HttpRequest, payload: RegisterIn):
             "role": user.role,
             "actor_id": actor_id,
         },
-    }
+    })
 
 
 @router.post("/login", response={200: AuthOut})

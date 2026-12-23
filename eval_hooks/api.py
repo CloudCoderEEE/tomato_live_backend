@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from django.conf import settings
 from django.db import transaction
 from django.http import HttpRequest
-from ninja import Router
+from ninja import Router, Status
 
 from accounts.models import RestaurantProfile, RiderProfile, User, UserRole
 from core.auth import create_jwt_token
@@ -146,8 +146,8 @@ def create_eval_actors(request: HttpRequest, payload: EvalActorsIn):
         for u in cust_users
     ]
 
-    return 201, {
+    return Status(201, {
         "riders": riders_out,
         "restaurants": restaurants_out,
         "customers": customers_out,
-    }
+    })

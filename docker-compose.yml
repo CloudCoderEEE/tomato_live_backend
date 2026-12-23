@@ -51,6 +51,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-}
       ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
     ports:
       - "${PORT:-8000}:8000"
@@ -59,6 +60,7 @@ services:
     build: .
     container_name: tomato-live-worker
     restart: unless-stopped
+    healthcheck: { disable: true }
     depends_on:
       postgres:
         condition: service_healthy
@@ -73,11 +75,17 @@ services:
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
+      CELERY_CONCURRENCY: ${CELERY_CONCURRENCY:-4}
+      DB_POOL_MIN_SIZE: ${WORKER_DB_POOL_MIN_SIZE:-2}
+      DB_POOL_MAX_SIZE: ${WORKER_DB_POOL_MAX_SIZE:-10}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-}
+      ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
 
   beat:
     build: .
     container_name: tomato-live-beat
     restart: unless-stopped
+    healthcheck: { disable: true }
     depends_on:
       postgres:
         condition: service_healthy
@@ -92,6 +100,10 @@ services:
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
+      DB_POOL_MIN_SIZE: 1
+      DB_POOL_MAX_SIZE: 2
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-}
+      ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
 
 volumes:
   postgres_data:

@@ -152,3 +152,26 @@ def test_hmac_webhook_verification():
     with pytest.raises(APIError) as exc:
         verify_webhook_signature(raw, None, secret=secret, now_ts=now)
     assert exc.value.status_code == 401
+
+
+def test_database_config_pooling_postgres_vs_sqlite(monkeypatch):
+    from config.settings import _build_database_config
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example:5432/mydb")
+    monkeypatch.delenv("DB_POOL_MIN_SIZE", raising=False)
+    monkeypatch.delenv("DB_POOL_MAX_SIZE", raising=False)
+    monkeypatch.delenv("DB_POOL_TIMEOUT", raising=False)
+    pg_cfg = _build_database_config()
+    assert pg_cfg["ENGINE"] == "django.db.backends.postgresql"
+    assert pg_cfg["CONN_MAX_AGE"] == 0
+    assert pg_cfg["OPTIONS"]["pool"] == {"min_size": 2, "max_size": 20, "timeout": 15}
+
+    monkeypatch.setenv("DB_POOL_MAX_SIZE", "10")
+    worker_cfg = _build_database_config()
+    assert worker_cfg["OPTIONS"]["pool"]["max_size"] == 10
+
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///test.sqlite3")
+    sqlite_cfg = _build_database_config()
+    assert sqlite_cfg["ENGINE"] == "django.db.backends.sqlite3"
+    assert "OPTIONS" not in sqlite_cfg
+    assert "CONN_MAX_AGE" not in sqlite_cfg

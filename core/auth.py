@@ -14,6 +14,7 @@ def create_jwt_token(
     role: str,
     email: str,
     actor_id: str | None = None,
+    rider_id: str | None = None,
 ) -> str:
     now = datetime.now(timezone.utc)
     payload: dict[str, Any] = {
@@ -25,7 +26,15 @@ def create_jwt_token(
     }
     if actor_id:
         payload["actor_id"] = str(actor_id)
+    resolved_rider_id = rider_id or (actor_id if role == "rider" else None)
+    if resolved_rider_id:
+        payload["rider_id"] = str(resolved_rider_id)
     return jwt.encode(payload, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
+
+
+def get_rider_id_from_claims(claims: dict[str, Any]) -> str:
+    """Resolve rider_id purely from signed JWT claims (supports legacy actor_id)."""
+    return str(claims.get("rider_id") or claims.get("actor_id") or "")
 
 
 def decode_jwt_token(token: str) -> dict[str, Any]:
@@ -58,7 +67,7 @@ def extract_bearer_or_query_token(request: HttpRequest) -> str:
 
 
 class JWTBearerAuth(HttpBearer):
-    """Django Ninja bearer auth returning decoded JWT claims dict on request.auth."""
+    """Stateless Django Ninja bearer auth returning signed JWT claims without DB queries."""
 
     def authenticate(self, request: HttpRequest, token: str) -> dict[str, Any]:
         return decode_jwt_token(token)

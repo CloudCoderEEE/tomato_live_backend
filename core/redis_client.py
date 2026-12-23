@@ -13,6 +13,9 @@ _sync_client: redis.Redis | None = None
 _async_pool: aioredis.ConnectionPool | None = None
 
 
+ACTIVE_ORDER_CACHE_TTL_SECONDS = 86_400
+
+
 class RedisKeys:
     RIDERS_GEO = "riders:geo"
     READY_ORDERS_GEO = "orders:ready:geo"
@@ -24,6 +27,14 @@ class RedisKeys:
     @staticmethod
     def rider_meta(rider_id: str) -> str:
         return f"rider:meta:{rider_id}"
+
+    @staticmethod
+    def rider_active_orders(rider_id: str) -> str:
+        return f"rider:active_orders:{rider_id}"
+
+    @staticmethod
+    def order_coords(order_id: str) -> str:
+        return f"order:coords:{order_id}"
 
     @staticmethod
     def order_track_channel(order_id: str) -> str:

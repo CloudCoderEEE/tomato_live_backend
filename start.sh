@@ -8,7 +8,7 @@ if [ "$ROLE" = "web" ]; then
   python manage.py migrate --noinput
   exec uvicorn config.asgi:application --host 0.0.0.0 --port "$PORT" --workers "${UVICORN_WORKERS:-1}" --lifespan off
 elif [ "$ROLE" = "worker" ]; then
-  exec celery -A config worker --loglevel=info --concurrency="${CELERY_CONCURRENCY:-8}"
+  exec celery -A config worker --loglevel=info --concurrency="${CELERY_CONCURRENCY:-4}"
 elif [ "$ROLE" = "beat" ]; then
   exec celery -A config beat --loglevel=info
 else
