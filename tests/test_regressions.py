@@ -117,6 +117,33 @@ def test_admin_cannot_be_self_registered(api_client, monkeypatch):
     assert login.status_code == 401
 
 
+def test_demo_logins_follow_the_eval_flag(api_client, monkeypatch):
+    def login(role):
+        body = {"email": f"{role}@tomato-live.example", "password": "tomato-demo-2026"}
+        return json_post(api_client, "/api/auth/login", body)
+
+    roles = ("customer", "restaurant", "rider", "admin")
+    monkeypatch.setenv("ENABLE_EVAL_HOOKS", "false")
+    call_command("ensure_demo_accounts")
+    assert [login(r).status_code for r in roles] == [401] * 4
+
+    monkeypatch.setenv("ENABLE_EVAL_HOOKS", "true")
+    call_command("ensure_demo_accounts")
+    call_command("ensure_demo_accounts")
+    users = {r: login(r).json()["user"] for r in roles}
+    assert all(users[r]["role"] == r for r in roles)
+    assert users["restaurant"]["actor_id"] and users["rider"]["actor_id"]
+
+    monkeypatch.setenv("ENABLE_EVAL_HOOKS", "false")
+    call_command("ensure_demo_accounts")
+    assert [login(r).status_code for r in roles] == [401] * 4
+
+
+def test_home_page_leads_to_the_docs(api_client):
+    r = api_client.get("/")
+    assert (r.status_code, r["Location"]) == (302, "/docs")
+
+
 def test_stranger_cannot_probe_order_status(api_client, eval_enabled):
     a = _create_actors(api_client, riders=0, customers=2)
     order = ready_order(a)

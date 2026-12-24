@@ -7,6 +7,7 @@ PORT="${PORT:-8000}"
 prepare() {
   python manage.py migrate --noinput
   python manage.py ensure_admin
+  python manage.py ensure_demo_accounts
 }
 # No access log: tracking URLs may carry ?token=<jwt>. Keep-alive must outlast the 5s ping
 # interval (Uvicorn defaults to exactly 5s), or pings race with the server closing the socket.

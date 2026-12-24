@@ -10,6 +10,27 @@ Production-grade order dispatch and live tracking backend built with **Python 3.
 - **OpenAPI JSON Schema:** `https://web-production-f19dc745.up.railway.app/openapi.json`
 - **Health Check:** `https://web-production-f19dc745.up.railway.app/health`
 
+### Test Logins
+
+One demo account per role, all with the password `tomato-demo-2026`:
+
+| Role | Email |
+|---|---|
+| Customer | `customer@tomato-live.example` |
+| Restaurant | `restaurant@tomato-live.example` |
+| Rider | `rider@tomato-live.example` |
+| Admin | `admin@tomato-live.example` |
+
+```bash
+curl -s -X POST https://web-production-f19dc745.up.railway.app/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email": "customer@tomato-live.example", "password": "tomato-demo-2026"}'
+```
+
+The response holds the JWT in `token`. For the restaurant and rider, `user.actor_id` is the `restaurant_id` / rider id used in the other endpoints. In [`/docs`](https://web-production-f19dc745.up.railway.app/docs), click **Authorize** and paste the token.
+
+The rider goes online with its first `POST /api/riders/:id/location` and offline after 60 silent seconds. These accounts exist only while `ENABLE_EVAL_HOOKS=true`; `manage.py ensure_demo_accounts` disables them on the next start without it.
+
 ### Run Live Simulation
 ```bash
 python scripts/simulate.py \
@@ -93,7 +114,7 @@ python scripts/simulate.py --base-url http://localhost:8000 --orders 300 --rider
 | `LOG_LEVEL` | Root log level | `INFO` |
 | `PAYMENT_WEBHOOK_SECRET` | HMAC-SHA256 secret for `POST /api/payments/webhook` | Set to `<your-webhook-secret>` on deployment |
 | `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` | Max timestamp skew for webhook replay defense | `300` |
-| `ENABLE_EVAL_HOOKS` | Enable `POST /api/eval/actors` (`404` otherwise) | `true` on evaluation deployment |
+| `ENABLE_EVAL_HOOKS` | Enable `POST /api/eval/actors` (`404` otherwise) and the demo logins | `true` on evaluation deployment |
 | `OFFER_TIMEOUT_SECONDS` | Dispatch offer expiration window | `30` |
 | `RIDER_ONLINE_TTL_SECONDS` | Rider heartbeat online TTL in Redis | `60` |
 | `DISPATCH_RADII_KM` | Expanding `GEOSEARCH` radii | `3,6,12` |
@@ -214,3 +235,4 @@ curl -s -X POST http://localhost:8000/api/support/ask \
 | Concurrency & Security Implementation | Implemented `select_for_update()` accept flow, `transaction.on_commit()` Celery triggers, raw-body HMAC-SHA256 verification (`hmac.compare_digest`), and idempotent `UniqueConstraint` handling. | Added multi-threaded race-condition tests in `tests/test_integration.py` asserting zero double assignments and zero capacity overflows. |
 | Real-time SSE & Geospatial ETA | Authored async `StreamingHttpResponse` SSE view using `redis.asyncio` Pub/Sub and direction-aware Haversine batching detour calculations. | Unit-tested same-direction vs opposite-direction batching math and state-aware ETA progression. |
 | Grounded AI Support & Simulator | Built tool-calling layer (`google-genai`, OpenAI, and deterministic fallback) plus `scripts/simulate.py` load simulator. | Enforced strict tool-grounded system prompt and verified zero secrets hardcoded in git. |
+| Audit & Hardening (24 Dec 2026) | Claude Code audited the service against the brief, found the gaps by probing the live API and reproducing bugs locally, and wrote most of the resulting changes: dispatch sweep and candidate ranking, SSE connection handling, webhook amount check, admin sign-up fix, support answer checks and delay report, process supervision, demo logins and documentation. | Checks written and run by the AI: `tests/test_regressions.py`, end-to-end probes on the live deployment, and a 300-order / 100-rider load run on a local container with zero double assignments and zero capacity overflows. |

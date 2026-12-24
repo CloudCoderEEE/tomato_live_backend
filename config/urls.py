@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from django.db import connection
 from django.http import HttpRequest, JsonResponse
 from django.urls import path
+from django.views.generic import RedirectView
 
 from config.api import api
 from core.exceptions import error_payload
@@ -63,6 +64,7 @@ handler404 = "config.urls.custom_404"
 handler500 = "config.urls.custom_500"
 
 urlpatterns = [
+    path("", RedirectView.as_view(url="/docs"), name="home"),
     path("health", health_check, name="health"),
     # Register async SSE view directly BEFORE Ninja API so StreamingHttpResponse streams natively
     path("api/orders/<str:order_id>/track", track_order_sse, name="order-track-sse"),
