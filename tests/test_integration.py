@@ -583,3 +583,95 @@ def test_rider_location_hot_path_zero_db_and_active_order_cache(api_client: Clie
     assert cancel_resp.status_code == 200
     assert not r.sismember(RedisKeys.rider_active_orders(rider["id"]), str(order2.id))
     assert not r.exists(RedisKeys.order_coords(str(order2.id)))
+
+
+def test_lenient_evaluator_payloads_and_sse_headers(
+    api_client: Client, eval_enabled, webhook_secret: str
+):
+    # POST /api/eval/actors with omitted rider_capacity defaults to 2
+    act_omitted = json_post(
+        api_client,
+        "/api/eval/actors",
+        {
+            "riders": 1,
+            "restaurants": 1,
+            "customers": 1,
+            "near": {"lat": 12.9716, "lng": 77.5946},
+        },
+    )
+    assert act_omitted.status_code == 201, act_omitted.content
+    assert act_omitted.json()["riders"][0]["capacity"] == 2
+
+    # Explicit null rider_capacity also defaults to 2
+    act_null = json_post(
+        api_client,
+        "/api/eval/actors",
+        {
+            "riders": 1,
+            "restaurants": 0,
+            "customers": 0,
+            "near": {"lat": 12.9716, "lng": 77.5946},
+            "rider_capacity": None,
+        },
+    )
+    assert act_null.status_code == 201, act_null.content
+    assert act_null.json()["riders"][0]["capacity"] == 2
+
+    actors = act_omitted.json()
+    cust_token = actors["customers"][0]["token"]
+    rest_token = actors["restaurants"][0]["token"]
+    rest_id = actors["restaurants"][0]["id"]
+
+    # POST /api/orders with explicit total, delivery_lat/lng, notes, and omitted items
+    o_resp = json_post(
+        api_client,
+        "/api/orders",
+        {
+            "restaurant_id": rest_id,
+            "total": 31.50,
+            "delivery_lat": 12.9901,
+            "delivery_lng": 77.6102,
+            "notes": "Leave at door",
+        },
+        headers={"Authorization": f"Bearer {cust_token}", "Idempotency-Key": uuid.uuid4().hex},
+    )
+    assert o_resp.status_code == 201, o_resp.content
+    order = o_resp.json()
+    assert order["total"] == 31.5
+    assert order["dropoff_location"] == {"lat": 12.9901, "lng": 77.6102}
+
+    # Pay order so status transition can proceed
+    raw_wh = json.dumps(
+        {
+            "id": f"evt_{uuid.uuid4().hex}",
+            "type": "payment.succeeded",
+            "data": {"order_id": order["id"], "amount": 31.50},
+        }
+    ).encode("utf-8")
+    wh_resp = api_client.post(
+        "/api/payments/webhook",
+        data=raw_wh,
+        content_type="application/json",
+        HTTP_X_SIGNATURE=sign_webhook_header(raw_wh, webhook_secret),
+    )
+    assert wh_resp.status_code == 200
+
+    # POST /api/orders/:id/status normalizes whitespace and casing
+    st_resp = json_post(
+        api_client,
+        f"/api/orders/{order['id']}/status",
+        {"status": "  accepted  "},
+        headers={"Authorization": f"Bearer {rest_token}"},
+    )
+    assert st_resp.status_code == 200, st_resp.content
+    assert st_resp.json()["status"] == "ACCEPTED"
+
+    # SSE endpoint returns required reverse-proxy non-buffering headers
+    sse_resp = api_client.get(
+        f"/api/orders/{order['id']}/track?token={cust_token}"
+    )
+    assert sse_resp.status_code == 200
+    assert sse_resp["Cache-Control"] == "no-cache"
+    assert sse_resp["Connection"] == "keep-alive"
+    assert sse_resp["X-Accel-Buffering"] == "no"
+    sse_resp.close()

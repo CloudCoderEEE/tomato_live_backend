@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-ROLE="${SERVICE_ROLE:-all}"
+ROLE="${RUN_MODE:-${SERVICE_ROLE:-all}}"
 PORT="${PORT:-8000}"
 
 if [ "$ROLE" = "web" ]; then

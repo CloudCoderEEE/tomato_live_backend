@@ -12,7 +12,7 @@ class EvalActorsIn(Schema):
     restaurants: int = Field(..., ge=0, le=200)
     customers: int = Field(..., ge=0, le=500)
     near: NearCoord
-    rider_capacity: int = Field(default=2, ge=1, le=20)
+    rider_capacity: int | None = Field(default=2, ge=1, le=20)
 
 
 class EvalRiderOut(Schema):

@@ -25,6 +25,38 @@ from collections import Counter
 import httpx
 
 
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+async def post_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_attempts: int = 4,
+    base_delay: float = 0.25,
+    **kwargs,
+) -> httpx.Response:
+    """POST with jittered exponential backoff on transient network/5xx/429 errors."""
+    last_exc: Exception | None = None
+    last_resp: httpx.Response | None = None
+    for attempt in range(max_attempts):
+        try:
+            resp = await client.post(url, **kwargs)
+            if resp.status_code not in RETRYABLE_STATUS_CODES or attempt == max_attempts - 1:
+                return resp
+            last_resp = resp
+        except httpx.RequestError as exc:
+            last_exc = exc
+            if attempt == max_attempts - 1:
+                raise
+        delay = base_delay * (2**attempt) + random.uniform(0.05, 0.25)
+        await asyncio.sleep(delay)
+    if last_resp is not None:
+        return last_resp
+    assert last_exc is not None
+    raise last_exc
+
+
 def sign_webhook(body_bytes: bytes, secret: str) -> str:
     ts = int(time.time())
     sig = hmac.new(
@@ -51,17 +83,21 @@ async def rider_ping_loop(
         lat += random.uniform(-0.0008, 0.0008)
         lng += random.uniform(-0.0008, 0.0008)
         try:
-            resp = await client.post(
+            resp = await post_with_retry(
+                client,
                 f"/api/riders/{rider['id']}/location",
                 json={"lat": round(lat, 6), "lng": round(lng, 6)},
                 headers=headers,
+                max_attempts=4,
             )
             if resp.status_code == 200:
                 metrics["pings_ok"] += 1
             else:
                 metrics["pings_err"] += 1
-        except Exception:
+                metrics["error_reasons"][f"ping_http_{resp.status_code}"] += 1
+        except Exception as exc:
             metrics["pings_err"] += 1
+            metrics["error_reasons"][f"ping_{type(exc).__name__}"] += 1
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=5.0)
@@ -85,9 +121,11 @@ async def rider_offer_loop(
             if resp.status_code == 200:
                 offers = resp.json().get("offers", [])
                 for off in offers:
-                    acc = await client.post(
+                    acc = await post_with_retry(
+                        client,
                         f"/api/riders/{rider['id']}/offers/{off['offer_id']}/accept",
                         headers=headers,
+                        max_attempts=3,
                     )
                     if acc.status_code == 200:
                         data = acc.json()
@@ -103,16 +141,20 @@ async def rider_offer_loop(
 
                         # Simulate pickup & delivery quickly to free capacity
                         await asyncio.sleep(random.uniform(0.3, 1.0))
-                        await client.post(
+                        await post_with_retry(
+                            client,
                             f"/api/orders/{oid}/status",
                             json={"status": "PICKED_UP"},
                             headers=headers,
+                            max_attempts=3,
                         )
                         await asyncio.sleep(random.uniform(0.3, 1.0))
-                        d_resp = await client.post(
+                        d_resp = await post_with_retry(
+                            client,
                             f"/api/orders/{oid}/status",
                             json={"status": "DELIVERED"},
                             headers=headers,
+                            max_attempts=3,
                         )
                         if d_resp.status_code == 200:
                             metrics["orders_delivered"] += 1
@@ -177,19 +219,22 @@ async def run_simulation(args: argparse.Namespace) -> None:
         "capacity_overflows": 0,
         "sse_events": 0,
         "dispatch_latencies_ms": [],
+        "error_reasons": Counter(),
     }
     assigned_orders: dict[str, str] = {}
     rider_active_counts: Counter = Counter()
     lock = asyncio.Lock()
     stop_event = asyncio.Event()
 
-    limits = httpx.Limits(max_connections=300, max_keepalive_connections=150)
-    async with httpx.AsyncClient(base_url=args.base_url, limits=limits, timeout=30.0) as client:
+    limits = httpx.Limits(max_connections=400, max_keepalive_connections=200)
+    timeout = httpx.Timeout(connect=10.0, read=45.0, write=15.0, pool=45.0)
+    async with httpx.AsyncClient(base_url=args.base_url, limits=limits, timeout=timeout) as client:
         print(
             f"[sim] Provisioning {args.riders} riders, {args.restaurants} restaurants, "
             f"{args.customers} customers near ({base_lat}, {base_lng})..."
         )
-        act = await client.post(
+        act = await post_with_retry(
+            client,
             "/api/eval/actors",
             json={
                 "riders": args.riders,
@@ -198,6 +243,8 @@ async def run_simulation(args: argparse.Namespace) -> None:
                 "near": {"lat": base_lat, "lng": base_lng},
                 "rider_capacity": args.capacity,
             },
+            max_attempts=4,
+            base_delay=0.5,
         )
         act.raise_for_status()
         actors = act.json()
@@ -228,68 +275,99 @@ async def run_simulation(args: argparse.Namespace) -> None:
         async def submit_order(idx: int) -> None:
             cust = customers[idx % len(customers)]
             rest = restaurants[idx % len(restaurants)]
+            idem_key = f"sim-{uuid.uuid4().hex}"
+            event_id = f"evt_sim_{uuid.uuid4().hex}"
             c_headers = {
                 "Authorization": f"Bearer {cust['token']}",
-                "Idempotency-Key": f"sim-{uuid.uuid4().hex}",
+                "Idempotency-Key": idem_key,
             }
             r_headers = {"Authorization": f"Bearer {rest['token']}"}
 
-            o_resp = await client.post(
-                "/api/orders",
-                json={
-                    "restaurant_id": rest["id"],
-                    "items": [{"name": "Margherita Pizza", "quantity": 1, "unit_price": 14.5}],
-                    "delivery_location": {
-                        "lat": round(base_lat + random.uniform(-0.02, 0.02), 6),
-                        "lng": round(base_lng + random.uniform(-0.02, 0.02), 6),
+            try:
+                o_resp = await post_with_retry(
+                    client,
+                    "/api/orders",
+                    json={
+                        "restaurant_id": rest["id"],
+                        "items": [{"name": "Margherita Pizza", "quantity": 1, "unit_price": 14.5}],
+                        "delivery_location": {
+                            "lat": round(base_lat + random.uniform(-0.02, 0.02), 6),
+                            "lng": round(base_lng + random.uniform(-0.02, 0.02), 6),
+                        },
                     },
-                },
-                headers=c_headers,
-            )
-            if o_resp.status_code not in (200, 201):
-                return
-            order = o_resp.json()
-            oid = order["id"]
-            metrics["orders_created"] += 1
+                    headers=c_headers,
+                    max_attempts=5,
+                )
+                if o_resp.status_code not in (200, 201):
+                    metrics["error_reasons"][f"order_http_{o_resp.status_code}"] += 1
+                    return
+                order = o_resp.json()
+                oid = order["id"]
+                metrics["orders_created"] += 1
 
-            # Sample SSE tracking on first 5 orders
-            if idx < 5:
-                asyncio.create_task(sse_probe(client, oid, cust["token"], metrics))
+                # Sample SSE tracking on first 5 orders
+                if idx < 5:
+                    asyncio.create_task(sse_probe(client, oid, cust["token"], metrics))
 
-            # Signed payment webhook
-            raw_wh = json.dumps(
-                {
-                    "id": f"evt_sim_{uuid.uuid4().hex}",
-                    "type": "payment.succeeded",
-                    "data": {"order_id": oid, "amount": order["total"]},
-                }
-            ).encode("utf-8")
-            wh_resp = await client.post(
-                "/api/payments/webhook",
-                content=raw_wh,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-Signature": sign_webhook(raw_wh, webhook_secret),
-                },
-            )
-            if wh_resp.status_code == 200:
+                # Signed payment webhook (fixed event_id so retries are strictly idempotent)
+                raw_wh = json.dumps(
+                    {
+                        "id": event_id,
+                        "type": "payment.succeeded",
+                        "data": {"order_id": oid, "amount": order["total"]},
+                    }
+                ).encode("utf-8")
+                wh_resp = None
+                for attempt in range(5):
+                    try:
+                        wh_resp = await client.post(
+                            "/api/payments/webhook",
+                            content=raw_wh,
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-Signature": sign_webhook(raw_wh, webhook_secret),
+                            },
+                        )
+                        if wh_resp.status_code not in RETRYABLE_STATUS_CODES:
+                            break
+                    except httpx.RequestError as exc:
+                        if attempt == 4:
+                            metrics["error_reasons"][f"webhook_{type(exc).__name__}"] += 1
+                            return
+                    await asyncio.sleep(0.25 * (2**attempt) + random.uniform(0.05, 0.25))
+
+                if wh_resp is None or wh_resp.status_code != 200:
+                    code = wh_resp.status_code if wh_resp is not None else "none"
+                    metrics["error_reasons"][f"webhook_http_{code}"] += 1
+                    return
                 metrics["orders_paid"] += 1
 
-            # ACCEPTED -> READY (triggers async Celery dispatch)
-            t0 = time.monotonic()
-            await client.post(
-                f"/api/orders/{oid}/status",
-                json={"status": "ACCEPTED"},
-                headers=r_headers,
-            )
-            rd = await client.post(
-                f"/api/orders/{oid}/status",
-                json={"status": "READY"},
-                headers=r_headers,
-            )
-            if rd.status_code == 200:
-                metrics["orders_ready"] += 1
-                metrics["dispatch_latencies_ms"].append(round((time.monotonic() - t0) * 1000, 1))
+                # ACCEPTED -> READY (triggers async Celery dispatch)
+                t0 = time.monotonic()
+                acc_resp = await post_with_retry(
+                    client,
+                    f"/api/orders/{oid}/status",
+                    json={"status": "ACCEPTED"},
+                    headers=r_headers,
+                    max_attempts=4,
+                )
+                if acc_resp.status_code != 200:
+                    metrics["error_reasons"][f"accept_http_{acc_resp.status_code}"] += 1
+                    return
+                rd = await post_with_retry(
+                    client,
+                    f"/api/orders/{oid}/status",
+                    json={"status": "READY"},
+                    headers=r_headers,
+                    max_attempts=4,
+                )
+                if rd.status_code == 200:
+                    metrics["orders_ready"] += 1
+                    metrics["dispatch_latencies_ms"].append(round((time.monotonic() - t0) * 1000, 1))
+                else:
+                    metrics["error_reasons"][f"ready_http_{rd.status_code}"] += 1
+            except Exception as exc:
+                metrics["error_reasons"][f"order_flow_{type(exc).__name__}"] += 1
 
         order_tasks: list[asyncio.Task] = []
         for i in range(args.orders):
@@ -322,6 +400,8 @@ async def run_simulation(args: argparse.Namespace) -> None:
     print(f"Dispatch enqueue latency p50 / p95: {p50} ms / {p95} ms")
     print(f"Double assignments: {metrics['double_assignments']}")
     print(f"Capacity overflows: {metrics['capacity_overflows']}")
+    if metrics["error_reasons"]:
+        print(f"Error breakdown: {dict(metrics['error_reasons'])}")
 
     if metrics["double_assignments"] > 0 or metrics["capacity_overflows"] > 0:
         raise SystemExit(1)

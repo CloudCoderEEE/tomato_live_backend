@@ -148,13 +148,18 @@ def create_order(
             404, "RESTAURANT_NOT_FOUND", f"Restaurant {payload.restaurant_id} not found"
         ) from exc
 
-    if payload.items:
-        total_decimal = sum(
+    items_total = (
+        sum(
             (Decimal(str(item.unit_price)) * item.quantity for item in payload.items),
             Decimal("0.00"),
         ).quantize(Decimal("0.01"))
-    elif payload.total is not None and payload.total > 0:
+        if payload.items
+        else Decimal("0.00")
+    )
+    if payload.total is not None and payload.total > 0:
         total_decimal = Decimal(str(payload.total)).quantize(Decimal("0.01"))
+    elif items_total > 0:
+        total_decimal = items_total
     else:
         raise APIError(
             400, "INVALID_ORDER_TOTAL", "Provide either non-empty items or a positive total"
@@ -167,16 +172,14 @@ def create_order(
         dropoff_lat = payload.delivery_location.lat
         dropoff_lng = payload.delivery_location.lng
     else:
-        dropoff_lat = (
-            payload.dropoff_lat
-            if payload.dropoff_lat is not None
-            else round(restaurant.lat + 0.012, 6)
+        raw_lat = (
+            payload.dropoff_lat if payload.dropoff_lat is not None else payload.delivery_lat
         )
-        dropoff_lng = (
-            payload.dropoff_lng
-            if payload.dropoff_lng is not None
-            else round(restaurant.lng + 0.012, 6)
+        raw_lng = (
+            payload.dropoff_lng if payload.dropoff_lng is not None else payload.delivery_lng
         )
+        dropoff_lat = raw_lat if raw_lat is not None else round(restaurant.lat + 0.012, 6)
+        dropoff_lng = raw_lng if raw_lng is not None else round(restaurant.lng + 0.012, 6)
 
     eta = calculate_eta_seconds(
         status=OrderStatus.PLACED,
@@ -264,6 +267,7 @@ def transition_order_status(
     role = str(claims.get("role", ""))
     sub = str(claims.get("sub", ""))
     actor_id = str(claims.get("actor_id", ""))
+    next_status = next_status.strip().upper()
     now = timezone.now()
 
     with transaction.atomic():

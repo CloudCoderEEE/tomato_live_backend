@@ -96,6 +96,7 @@ async def track_order_sse(request: HttpRequest, order_id: str):
         _sse_event_stream(str(order_id), snapshot),
         content_type="text/event-stream; charset=utf-8",
     )
-    response["Cache-Control"] = "no-cache, no-transform"
+    response["Cache-Control"] = "no-cache"
+    response["Connection"] = "keep-alive"
     response["X-Accel-Buffering"] = "no"
     return response

@@ -175,3 +175,21 @@ def test_database_config_pooling_postgres_vs_sqlite(monkeypatch):
     assert sqlite_cfg["ENGINE"] == "django.db.backends.sqlite3"
     assert "OPTIONS" not in sqlite_cfg
     assert "CONN_MAX_AGE" not in sqlite_cfg
+
+
+def test_default_rate_limit_high_enough_for_eval(monkeypatch):
+    import ast
+    from pathlib import Path
+
+    # Verify the fallback default in config/settings.py is 5000 regardless of local .env
+    src = Path("config/settings.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    found = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == "RATE_LIMIT_DEFAULT_PER_MIN":
+                    found = node.value
+    assert isinstance(found, ast.Call)
+    assert isinstance(found.args[1], ast.Constant)
+    assert found.args[1].value == 5000
