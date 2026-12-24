@@ -90,6 +90,7 @@ def update_rider_location(rider_id: str, lat: float, lng: float) -> dict[str, An
                 "timestamp": now_iso,
                 "data": {
                     "order_id": oid,
+                    "status": status,
                     "rider_id": rid,
                     "rider_location": {"lat": lat, "lng": lng},
                     "eta_seconds": eta_seconds,

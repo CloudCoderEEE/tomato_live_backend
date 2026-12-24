@@ -8,7 +8,7 @@ from django.db.models.functions import Greatest
 from django.utils import timezone
 
 from accounts.models import RestaurantProfile, RiderProfile
-from core.exceptions import APIError
+from core.exceptions import APIError, INVALID_ID_ERRORS
 from core.geo import calculate_eta_seconds, compute_surge_multiplier
 from core.redis_client import (
     ACTIVE_ORDER_CACHE_TTL_SECONDS,
@@ -39,6 +39,22 @@ def get_rider_live_location(rider_id: str | None) -> dict[str, float] | None:
     return None
 
 
+def is_rider_online(rider_id: Any) -> bool | None:
+    """False once the rider has been silent for 60s, i.e. rider_location is only last-known."""
+    if not rider_id:
+        return None
+    try:
+        return bool(get_redis().exists(RedisKeys.rider_online(str(rider_id))))
+    except Exception:
+        return None
+
+
+def prep_elapsed_seconds(order: Order) -> float:
+    if order.status != OrderStatus.ACCEPTED or not order.accepted_at:
+        return 0.0
+    return (timezone.now() - order.accepted_at).total_seconds()
+
+
 def serialize_order(
     order: Order,
     *,
@@ -61,6 +77,7 @@ def serialize_order(
             dropoff_lng=order.dropoff_lng,
             rider_lat=rider_location["lat"] if rider_location else None,
             rider_lng=rider_location["lng"] if rider_location else None,
+            prep_elapsed_seconds=prep_elapsed_seconds(order),
         )
 
     return {
@@ -78,6 +95,7 @@ def serialize_order(
         "dropoff_location": {"lat": order.dropoff_lat, "lng": order.dropoff_lng},
         "delivery_address": order.delivery_address,
         "rider_location": rider_location,
+        "rider_online": is_rider_online(order.rider_id) if include_live_location else None,
         "cancel_reason": order.cancel_reason,
         "created_at": order.created_at.isoformat(),
         "updated_at": order.updated_at.isoformat(),
@@ -143,7 +161,7 @@ def create_order(
 
     try:
         restaurant = RestaurantProfile.objects.get(id=payload.restaurant_id)
-    except (RestaurantProfile.DoesNotExist, ValueError) as exc:
+    except (RestaurantProfile.DoesNotExist, *INVALID_ID_ERRORS) as exc:
         raise APIError(
             404, "RESTAURANT_NOT_FOUND", f"Restaurant {payload.restaurant_id} not found"
         ) from exc
@@ -233,7 +251,7 @@ def get_authorized_order(
 ) -> dict[str, Any]:
     try:
         order = Order.objects.select_related("restaurant", "rider").get(id=order_id)
-    except (Order.DoesNotExist, ValueError) as exc:
+    except (Order.DoesNotExist, *INVALID_ID_ERRORS) as exc:
         raise APIError(404, "ORDER_NOT_FOUND", f"Order {order_id} not found") from exc
 
     role = claims.get("role")
@@ -273,11 +291,12 @@ def transition_order_status(
     with transaction.atomic():
         try:
             order = (
-                Order.objects.select_for_update()
+                # of=self: do not also lock the restaurant row and serialize its orders
+                Order.objects.select_for_update(of=("self",))
                 .select_related("restaurant")
                 .get(id=order_id)
             )
-        except (Order.DoesNotExist, ValueError) as exc:
+        except (Order.DoesNotExist, *INVALID_ID_ERRORS) as exc:
             raise APIError(404, "ORDER_NOT_FOUND", f"Order {order_id} not found") from exc
 
         is_restaurant_owner = (
@@ -294,6 +313,7 @@ def transition_order_status(
             is_restaurant_owner=is_restaurant_owner,
             is_order_customer=is_order_customer,
             is_assigned_rider=is_assigned_rider,
+            has_rider=order.rider_id is not None,
         )
 
         prev_status = order.status

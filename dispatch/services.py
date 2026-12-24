@@ -1,18 +1,15 @@
+import uuid
 from datetime import timedelta
 from typing import Any
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F
+from django.db.models import Exists, F, OuterRef, Prefetch, Q
 from django.utils import timezone
 
 from accounts.models import RiderProfile
-from core.exceptions import APIError
-from core.geo import (
-    calculate_batch_detour_km,
-    calculate_eta_seconds,
-    compute_surge_multiplier,
-)
+from core.exceptions import APIError, INVALID_ID_ERRORS
+from core.geo import calculate_batch_detour_km, calculate_eta_seconds
 from core.redis_client import (
     ACTIVE_ORDER_CACHE_TTL_SECONDS,
     RedisKeys,
@@ -21,7 +18,176 @@ from core.redis_client import (
 )
 from dispatch.models import OfferStatus, OrderOffer
 from orders.models import Order, OrderEvent, OrderStatus
-from orders.services import get_rider_live_location
+from orders.services import compute_zone_surge, get_rider_live_location
+
+CANDIDATE_CHUNK = 100
+SWEEP_LIMIT = 200
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _live_pending(now) -> Q:
+    return Q(status=OfferStatus.PENDING, expires_at__gt=now)
+
+
+def _find_candidates(order: Order, previously_offered: dict[str, Any], surge: float) -> list[dict]:
+    """
+    Rank riders who could take this order, best first.
+
+    Preference order: riders not asked yet, then riders whose earlier offer lapsed
+    (longest ago first). Within each group an idle rider or a route-compatible batch
+    beats a rider who merely has spare capacity, and nearer beats further.
+    """
+    now = timezone.now()
+    r = get_redis()
+    rest = order.restaurant
+    reject_cutoff = now - timedelta(seconds=settings.REJECT_COOLDOWN_SECONDS)
+    max_detour = settings.BATCH_MAX_DETOUR_KM * surge  # busier zone -> batch harder
+    seen: set[str] = set()
+    found: list[dict[str, Any]] = []
+
+    for radius_km in settings.DISPATCH_RADII_KM:
+        ring = r.geosearch(
+            RedisKeys.RIDERS_GEO,
+            longitude=rest.lng,
+            latitude=rest.lat,
+            radius=radius_km,
+            unit="km",
+            withdist=True,
+            sort="ASC",
+        ) or []
+        ring = [(str(m), float(d)) for m, d in ring if str(m) not in seen and _is_uuid(str(m))]
+        seen.update(rid for rid, _ in ring)
+
+        # Walk outwards in chunks, so a crowd of busy riders can never hide a free one
+        for i in range(0, len(ring), CANDIDATE_CHUNK):
+            chunk = ring[i : i + CANDIDATE_CHUNK]
+            flags = r.mget([RedisKeys.rider_online(rid) for rid, _ in chunk])
+            distances = {rid: dist for (rid, dist), flag in zip(chunk, flags) if flag}
+            if not distances:
+                continue
+            riders = RiderProfile.objects.filter(
+                id__in=list(distances), active_order_count__lt=F("capacity")
+            ).prefetch_related(
+                # Only live rows: a rider's full history grows without bound
+                Prefetch(
+                    "orders",
+                    queryset=Order.objects.filter(
+                        status__in=(OrderStatus.READY, OrderStatus.PICKED_UP)
+                    ).select_related("restaurant"),
+                    to_attr="active_orders",
+                ),
+                Prefetch(
+                    "offers",
+                    queryset=OrderOffer.objects.filter(_live_pending(now)),
+                    to_attr="pending_offers",
+                ),
+            )
+            for rider in riders:
+                rid = str(rider.id)
+                if rider.active_order_count + len(rider.pending_offers) >= rider.capacity:
+                    continue
+                last = previously_offered.get(rid)
+                if last and last["rejected"] and last["at"] > reject_cutoff:
+                    continue
+
+                dist_km = distances[rid]
+                tier, score, batched, detour = 0, dist_km, False, None
+                if rider.active_order_count > 0:
+                    tier, score = 1, dist_km
+                    if (
+                        settings.ENABLE_BATCHING
+                        and rider.active_order_count == 1
+                        and len(rider.active_orders) == 1
+                    ):
+                        current = rider.active_orders[0]
+                        check = calculate_batch_detour_km(
+                            current.restaurant.lat,
+                            current.restaurant.lng,
+                            current.dropoff_lat,
+                            current.dropoff_lng,
+                            rest.lat,
+                            rest.lng,
+                            order.dropoff_lat,
+                            order.dropoff_lng,
+                            max_detour_km=max_detour,
+                        )
+                        if check["compatible"]:
+                            detour = float(check["detour_km"])
+                            tier, batched = 0, True
+                            score = dist_km + detour * 0.5 + 0.35
+                found.append(
+                    {
+                        "rider_id": rid,
+                        "distance_km": dist_km,
+                        "batched": batched,
+                        "detour_km": detour,
+                        "rank": (
+                            1 if last else 0,
+                            last["at"].timestamp() if last else 0.0,
+                            tier,
+                            score,
+                        ),
+                    }
+                )
+            if any(c["rank"][0] == 0 and c["rank"][2] == 0 for c in found):
+                return sorted(found, key=lambda c: c["rank"])
+
+    return sorted(found, key=lambda c: c["rank"])
+
+
+def _try_create_offer(order_id: str, candidate: dict[str, Any], surge: float) -> dict[str, Any]:
+    """
+    Offer the order to one candidate, re-checking everything under row locks
+    (Order -> RiderProfile, the same order accept_offer uses). One transaction per
+    candidate, so a dispatcher never holds two rider locks at once.
+    """
+    from dispatch.tasks import handle_offer_timeout
+
+    with transaction.atomic():
+        order = Order.objects.select_for_update().get(id=order_id)
+        if order.status != OrderStatus.READY or order.rider_id is not None:
+            return {"action": "order_claimed_concurrently"}
+
+        now = timezone.now()
+        if OrderOffer.objects.filter(_live_pending(now), order=order).exists():
+            return {"action": "offer_already_pending"}
+
+        rider = RiderProfile.objects.select_for_update().get(id=candidate["rider_id"])
+        pending = OrderOffer.objects.filter(_live_pending(now), rider=rider).count()
+        if rider.active_order_count + pending >= rider.capacity:
+            return {"action": "rider_full"}
+
+        order.surge_multiplier = surge
+        order.save(update_fields=["surge_multiplier", "updated_at"])
+        offer = OrderOffer.objects.create(
+            order=order,
+            rider=rider,
+            status=OfferStatus.PENDING,
+            batched=candidate["batched"],
+            distance_km=candidate["distance_km"],
+            detour_km=candidate["detour_km"],
+            expires_at=now + timedelta(seconds=settings.OFFER_TIMEOUT_SECONDS),
+        )
+        offer_id = str(offer.id)
+        transaction.on_commit(
+            lambda: handle_offer_timeout.apply_async(
+                args=[offer_id], countdown=settings.OFFER_TIMEOUT_SECONDS
+            )
+        )
+    return {
+        "action": "offer_created",
+        "offer_id": offer_id,
+        "rider_id": candidate["rider_id"],
+        "batched": candidate["batched"],
+        "surge_multiplier": surge,
+    }
 
 
 def run_dispatch_order(
@@ -30,217 +196,98 @@ def run_dispatch_order(
     excluded_rider_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Core asynchronous dispatch logic executed inside the Celery worker.
-    1. Expands Redis GEOSEARCH radius (3km -> 6km -> 12km) around restaurant.
-    2. Filters riders with active 60s online TTL key in Redis.
-    3. Checks capacity in Postgres (and supports route-compatible batching for cap >= 2).
-    4. Creates OrderOffer (30s expiry) and schedules handle_offer_timeout Celery task.
+    Find the best rider for a READY order and offer it to them (runs in Celery).
+
+    excluded_rider_ids are riders already asked; they are only asked again when nobody
+    else can take the order. When no rider is found the task retries quickly up to
+    DISPATCH_MAX_ATTEMPTS, after which run_dispatch_sweep keeps the order alive.
     """
-    from dispatch.tasks import dispatch_order, handle_offer_timeout
+    from dispatch.tasks import dispatch_order
 
     try:
-        order = (
-            Order.objects.select_related("restaurant")
-            .prefetch_related("offers")
-            .get(id=order_id)
-        )
-    except (Order.DoesNotExist, ValueError):
+        order = Order.objects.select_related("restaurant").get(id=order_id)
+    except (Order.DoesNotExist, *INVALID_ID_ERRORS):
         return {"action": "order_not_found"}
 
     if order.status != OrderStatus.READY or order.rider_id is not None:
         return {"action": "order_not_dispatchable"}
 
     now = timezone.now()
-    existing_offers = list(order.offers.all())
-
-    # Do not create duplicate active PENDING offers for the same order
-    for off in existing_offers:
+    offers = list(order.offers.order_by("created_at"))
+    for off in offers:
         if off.status == OfferStatus.PENDING and off.expires_at > now:
             return {"action": "offer_already_pending", "offer_id": str(off.id)}
 
-    excluded = set(str(x) for x in (excluded_rider_ids or []))
-    for off in existing_offers:
-        excluded.add(str(off.rider_id))
-
-    r = get_redis()
-    rest_lat = order.restaurant.lat
-    rest_lng = order.restaurant.lng
-
-    best_candidate: dict[str, Any] | None = None
-    online_in_zone = 0
-
-    for radius_km in settings.DISPATCH_RADII_KM:
-        raw_results = r.geosearch(
-            RedisKeys.RIDERS_GEO,
-            longitude=rest_lng,
-            latitude=rest_lat,
-            radius=radius_km,
-            unit="km",
-            withdist=True,
-            sort="ASC",
-            count=100,
-        ) or []
-
-        if not raw_results:
-            continue
-
-        dist_map: dict[str, float] = {}
-        rider_ids: list[str] = []
-        for entry in raw_results:
-            rid = str(entry[0])
-            dist = float(entry[1])
-            rider_ids.append(rid)
-            dist_map[rid] = dist
-
-        # Batch verify 60s online heartbeat key in Redis
-        online_flags = r.mget([RedisKeys.rider_online(rid) for rid in rider_ids])
-        online_ids = [rid for rid, flag in zip(rider_ids, online_flags) if flag]
-        online_in_zone = max(online_in_zone, len(online_ids))
-
-        eligible_ids = [rid for rid in online_ids if rid not in excluded]
-        if not eligible_ids:
-            continue
-
-        riders = list(
-            RiderProfile.objects.filter(id__in=eligible_ids).prefetch_related(
-                "orders__restaurant", "offers"
-            )
-        )
-
-        candidates: list[dict[str, Any]] = []
-        for rider in riders:
-            active_pending = sum(
-                1
-                for o in rider.offers.all()
-                if o.status == OfferStatus.PENDING and o.expires_at > now
-            )
-            if rider.active_order_count >= rider.capacity:
-                continue
-            if rider.active_order_count + active_pending >= rider.capacity:
-                continue
-
-            dist_km = dist_map.get(str(rider.id), 999.0)
-
-            if rider.active_order_count == 0:
-                candidates.append(
-                    {
-                        "rider_id": str(rider.id),
-                        "distance_km": dist_km,
-                        "batched": False,
-                        "detour_km": None,
-                        "score": dist_km,
-                    }
-                )
-            elif (
-                settings.ENABLE_BATCHING
-                and rider.active_order_count == 1
-                and rider.capacity >= 2
-            ):
-                active_orders = [
-                    o
-                    for o in rider.orders.all()
-                    if o.status in (OrderStatus.READY, OrderStatus.PICKED_UP)
-                ]
-                if len(active_orders) == 1:
-                    existing = active_orders[0]
-                    check = calculate_batch_detour_km(
-                        existing.restaurant.lat,
-                        existing.restaurant.lng,
-                        existing.dropoff_lat,
-                        existing.dropoff_lng,
-                        rest_lat,
-                        rest_lng,
-                        order.dropoff_lat,
-                        order.dropoff_lng,
-                    )
-                    if check["compatible"]:
-                        detour = float(check["detour_km"])
-                        candidates.append(
-                            {
-                                "rider_id": str(rider.id),
-                                "distance_km": dist_km,
-                                "batched": True,
-                                "detour_km": detour,
-                                "score": dist_km + detour * 0.5 + 0.35,
-                            }
-                        )
-
-        if candidates:
-            candidates.sort(key=lambda c: c["score"])
-            best_candidate = candidates[0]
-            break
-
-    # Bonus: Zone surge multiplier
-    try:
-        ready_nearby = r.geosearch(
-            RedisKeys.READY_ORDERS_GEO,
-            longitude=rest_lng,
-            latitude=rest_lat,
-            radius=settings.SURGE_RADIUS_KM,
-            unit="km",
-        ) or []
-        surge_mult = compute_surge_multiplier(len(ready_nearby), online_in_zone)
-    except Exception:
-        surge_mult = 1.0
-
-    if best_candidate is None:
-        if attempt < settings.DISPATCH_MAX_ATTEMPTS:
-            next_excluded = [] if attempt % 5 == 0 else list(excluded)
-            wait_s = (now - order.ready_at).total_seconds() if order.ready_at else 0.0
-            priority = 1 if (surge_mult >= 1.35 or wait_s > 60) else 5
-            dispatch_order.apply_async(
-                args=[str(order.id)],
-                kwargs={"attempt": attempt + 1, "excluded_rider_ids": next_excluded},
-                countdown=settings.DISPATCH_RETRY_DELAY_SECONDS,
-                priority=priority,
-            )
-            return {"action": "requeued_no_riders", "attempt": attempt + 1}
-        return {"action": "exhausted_no_riders"}
-
-    expires_at = timezone.now() + timedelta(seconds=settings.OFFER_TIMEOUT_SECONDS)
-
-    with transaction.atomic():
-        locked_order = Order.objects.select_for_update().get(id=order_id)
-        if locked_order.status != OrderStatus.READY or locked_order.rider_id is not None:
-            return {"action": "order_claimed_concurrently"}
-
-        if OrderOffer.objects.filter(
-            order=locked_order,
-            status=OfferStatus.PENDING,
-            expires_at__gt=timezone.now(),
-        ).exists():
-            return {"action": "offer_already_pending"}
-
-        locked_order.surge_multiplier = surge_mult
-        locked_order.save(update_fields=["surge_multiplier", "updated_at"])
-
-        offer = OrderOffer.objects.create(
-            order=locked_order,
-            rider_id=best_candidate["rider_id"],
-            status=OfferStatus.PENDING,
-            batched=best_candidate["batched"],
-            distance_km=best_candidate["distance_km"],
-            detour_km=best_candidate["detour_km"],
-            expires_at=expires_at,
-        )
-
-        offer_id_str = str(offer.id)
-
-        def _schedule_timeout() -> None:
-            handle_offer_timeout.apply_async(
-                args=[offer_id_str],
-                countdown=settings.OFFER_TIMEOUT_SECONDS,
-            )
-
-        transaction.on_commit(_schedule_timeout)
-
-    return {
-        "action": "offer_created",
-        "offer_id": str(offer.id),
-        "rider_id": best_candidate["rider_id"],
-        "batched": best_candidate["batched"],
-        "surge_multiplier": surge_mult,
+    previously_offered: dict[str, Any] = {
+        str(rid): {"at": order.ready_at or now, "rejected": False}
+        for rid in (excluded_rider_ids or [])
     }
+    for off in offers:
+        previously_offered[str(off.rider_id)] = {
+            "at": off.created_at,
+            "rejected": off.status == OfferStatus.REJECTED,
+        }
+
+    surge = compute_zone_surge(order.restaurant.lat, order.restaurant.lng)
+    for candidate in _find_candidates(order, previously_offered, surge):
+        outcome = _try_create_offer(order_id, candidate, surge)
+        if outcome["action"] != "rider_full":
+            return outcome
+
+    if attempt < settings.DISPATCH_MAX_ATTEMPTS:
+        dispatch_order.apply_async(
+            args=[str(order.id)],
+            kwargs={"attempt": attempt + 1},
+            countdown=settings.DISPATCH_RETRY_DELAY_SECONDS,
+        )
+        return {"action": "requeued_no_riders", "attempt": attempt + 1}
+    return {"action": "left_for_sweep"}
+
+
+def run_dispatch_sweep() -> dict[str, int]:
+    """
+    Safety net (Celery Beat). Postgres, not the queue, is the source of truth, so orders
+    survive lost tasks, worker restarts and long rider shortages: lapsed offers are
+    expired, and every READY order without a rider or a live offer is dispatched again,
+    longest-waiting first.
+    """
+    from dispatch.tasks import dispatch_order
+
+    now = timezone.now()
+    lapsed = OrderOffer.objects.filter(
+        status=OfferStatus.PENDING, expires_at__lt=now - timedelta(seconds=5)
+    ).order_by("expires_at")
+    expired = 0
+    for offer_id in list(lapsed.values_list("id", flat=True)[:SWEEP_LIMIT]):
+        if run_offer_timeout(str(offer_id))["action"] != "already_resolved":
+            expired += 1
+
+    live = OrderOffer.objects.filter(_live_pending(now), order=OuterRef("pk"))
+    waiting = Order.objects.filter(
+        ~Exists(live),
+        status=OrderStatus.READY,
+        rider__isnull=True,
+        ready_at__lt=now - timedelta(seconds=5),
+    ).order_by("ready_at")
+    ids = [str(i) for i in waiting.values_list("id", flat=True)[:SWEEP_LIMIT]]
+    for oid in ids:
+        # attempt=MAX: one try, no retry chain; the next sweep is the retry
+        dispatch_order.delay(oid, attempt=settings.DISPATCH_MAX_ATTEMPTS)
+    return {"offers_expired": expired, "orders_redispatched": len(ids)}
+
+
+def _redispatch_on_commit(order: Order) -> int:
+    """Move the order on to the next rider once the current transaction commits."""
+    from dispatch.tasks import dispatch_order
+
+    asked = sorted(
+        {str(r) for r in OrderOffer.objects.filter(order=order).values_list("rider_id", flat=True)}
+    )
+    oid = str(order.id)
+    transaction.on_commit(
+        lambda: dispatch_order.delay(oid, attempt=len(asked) + 1, excluded_rider_ids=asked)
+    )
+    return len(asked)
 
 
 def run_offer_timeout(offer_id: str) -> dict[str, Any]:
@@ -248,11 +295,9 @@ def run_offer_timeout(offer_id: str) -> dict[str, Any]:
     Executed after 30s countdown by Celery.
     Marks PENDING offer as EXPIRED and re-enqueues dispatch_order excluding prior riders.
     """
-    from dispatch.tasks import dispatch_order
-
     try:
         peek = OrderOffer.objects.only("id", "order_id", "rider_id").get(id=offer_id)
-    except (OrderOffer.DoesNotExist, ValueError):
+    except (OrderOffer.DoesNotExist, *INVALID_ID_ERRORS):
         return {"action": "offer_not_found"}
 
     with transaction.atomic():
@@ -268,21 +313,10 @@ def run_offer_timeout(offer_id: str) -> dict[str, Any]:
         offer.save(update_fields=["status", "responded_at", "updated_at"])
 
         if order.status == OrderStatus.READY and order.rider_id is None:
-            prior_riders = list(
-                OrderOffer.objects.filter(order=order).values_list("rider_id", flat=True)
-            )
-            excluded = list({str(r) for r in prior_riders} | {str(offer.rider_id)})
-            oid = str(order.id)
-
-            def _redispatch() -> None:
-                dispatch_order.delay(
-                    oid,
-                    attempt=len(excluded) + 1,
-                    excluded_rider_ids=excluded,
-                )
-
-            transaction.on_commit(_redispatch)
-            return {"action": "expired_and_redispatched", "excluded_count": len(excluded)}
+            return {
+                "action": "expired_and_redispatched",
+                "excluded_count": _redispatch_on_commit(order),
+            }
 
     return {"action": "expired_only"}
 
@@ -328,7 +362,7 @@ def accept_offer(rider_id: str, offer_id: str) -> dict[str, Any]:
     """
     try:
         peek = OrderOffer.objects.only("id", "order_id", "rider_id").get(id=offer_id)
-    except (OrderOffer.DoesNotExist, ValueError) as exc:
+    except (OrderOffer.DoesNotExist, *INVALID_ID_ERRORS) as exc:
         raise APIError(404, "OFFER_NOT_FOUND", f"Offer {offer_id} not found") from exc
 
     if str(peek.rider_id) != str(rider_id):
@@ -336,12 +370,11 @@ def accept_offer(rider_id: str, offer_id: str) -> dict[str, Any]:
 
     conflict: APIError | None = None
     result: dict[str, Any] = {}
-    now = timezone.now()
 
     with transaction.atomic():
         # 1. Lock ORDER
         order = (
-            Order.objects.select_for_update()
+            Order.objects.select_for_update(of=("self",))
             .select_related("restaurant")
             .get(id=peek.order_id)
         )
@@ -349,6 +382,8 @@ def accept_offer(rider_id: str, offer_id: str) -> dict[str, Any]:
         rider = RiderProfile.objects.select_for_update().get(id=rider_id)
         # 3. Lock OFFER
         offer = OrderOffer.objects.select_for_update().get(id=offer_id)
+        # Read the clock only now: waiting for the locks may have outlived the offer
+        now = timezone.now()
 
         if str(offer.rider_id) != str(rider_id):
             conflict = APIError(403, "FORBIDDEN", "Offer does not belong to this rider")
@@ -359,6 +394,17 @@ def accept_offer(rider_id: str, offer_id: str) -> dict[str, Any]:
             offer.status = OfferStatus.EXPIRED
             offer.responded_at = now
             offer.save(update_fields=["status", "responded_at", "updated_at"])
+            has_other_pending = (
+                OrderOffer.objects.filter(order=order, status=OfferStatus.PENDING)
+                .exclude(id=offer.id)
+                .exists()
+            )
+            if (
+                order.rider_id is None
+                and order.status == OrderStatus.READY
+                and not has_other_pending
+            ):
+                _redispatch_on_commit(order)
             conflict = APIError(
                 409,
                 "OFFER_EXPIRED",
@@ -375,6 +421,11 @@ def accept_offer(rider_id: str, offer_id: str) -> dict[str, Any]:
             )
             conflict = APIError(409, "ORDER_ALREADY_ASSIGNED", msg)
         elif rider.active_order_count >= rider.capacity:
+            # This rider cannot take it, so do not make the food wait out the 30 seconds
+            offer.status = OfferStatus.SUPERSEDED
+            offer.responded_at = now
+            offer.save(update_fields=["status", "responded_at", "updated_at"])
+            _redispatch_on_commit(order)
             conflict = APIError(
                 409,
                 "CAPACITY_EXCEEDED",
@@ -506,11 +557,9 @@ def accept_offer(rider_id: str, offer_id: str) -> dict[str, Any]:
 
 
 def reject_offer(rider_id: str, offer_id: str) -> dict[str, Any]:
-    from dispatch.tasks import dispatch_order
-
     try:
         peek = OrderOffer.objects.only("id", "order_id", "rider_id").get(id=offer_id)
-    except (OrderOffer.DoesNotExist, ValueError) as exc:
+    except (OrderOffer.DoesNotExist, *INVALID_ID_ERRORS) as exc:
         raise APIError(404, "OFFER_NOT_FOUND", f"Offer {offer_id} not found") from exc
 
     if str(peek.rider_id) != str(rider_id):
@@ -529,19 +578,6 @@ def reject_offer(rider_id: str, offer_id: str) -> dict[str, Any]:
         offer.save(update_fields=["status", "responded_at", "updated_at"])
 
         if order.status == OrderStatus.READY and order.rider_id is None:
-            prior = list(
-                OrderOffer.objects.filter(order=order).values_list("rider_id", flat=True)
-            )
-            excluded = list({str(r) for r in prior} | {str(rider_id)})
-            oid = str(order.id)
-
-            def _redispatch() -> None:
-                dispatch_order.delay(
-                    oid,
-                    attempt=len(excluded) + 1,
-                    excluded_rider_ids=excluded,
-                )
-
-            transaction.on_commit(_redispatch)
+            _redispatch_on_commit(order)
 
     return {"offer_id": str(offer_id), "order_id": str(peek.order_id), "status": OfferStatus.REJECTED}

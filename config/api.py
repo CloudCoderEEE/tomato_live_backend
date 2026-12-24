@@ -2,6 +2,8 @@ import logging
 from typing import Any
 
 from django.core.exceptions import ObjectDoesNotExist
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import DataError
 from django.http import Http404, HttpRequest, JsonResponse
 from ninja import NinjaAPI
 from ninja.errors import AuthenticationError, HttpError, ValidationError
@@ -77,6 +79,16 @@ def handle_does_not_exist(request: HttpRequest, exc: ObjectDoesNotExist) -> Json
     return JsonResponse(
         error_payload("NOT_FOUND", str(exc) or "Requested record not found"),
         status=404,
+    )
+
+
+@api.exception_handler(DjangoValidationError)
+@api.exception_handler(DataError)
+def handle_unstorable_value(request: HttpRequest, exc: Exception) -> JsonResponse:
+    """A value passed schema validation but the database cannot hold it (bad UUID, NUL byte)."""
+    logger.info("Unstorable value on %s %s: %s", request.method, request.path, exc)
+    return JsonResponse(
+        error_payload("VALIDATION_ERROR", "A supplied value has an invalid format"), status=400
     )
 
 

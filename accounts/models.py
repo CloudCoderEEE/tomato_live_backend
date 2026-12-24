@@ -32,7 +32,8 @@ class UserManager(BaseUserManager):
         return user
 
     def create_superuser(self, email: str, password: str, name: str = "Admin", **extra_fields) -> "User":
-        return self.create_user(email=email, password=password, name=name, role=UserRole.ADMIN, **extra_fields)
+        extra_fields["role"] = UserRole.ADMIN
+        return self.create_user(email=email, password=password, name=name, **extra_fields)
 
 
 class User(AbstractBaseUser):
@@ -47,7 +48,7 @@ class User(AbstractBaseUser):
     objects = UserManager()
 
     USERNAME_FIELD = "email"
-    REQUIRED_FIELDS = ["name", "role"]
+    REQUIRED_FIELDS = ["name"]
 
     class Meta:
         db_table = "users"

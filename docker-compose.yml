@@ -54,7 +54,7 @@ services:
       PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-}
       ENABLE_EVAL_HOOKS: ${ENABLE_EVAL_HOOKS:-false}
     ports:
-      - "${PORT:-8000}:8000"
+      - "${PORT:-8000}:${PORT:-8000}"
 
   worker:
     build: .

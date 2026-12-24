@@ -20,7 +20,17 @@ def validate_order_transition(
     is_restaurant_owner: bool,
     is_order_customer: bool,
     is_assigned_rider: bool,
+    has_rider: bool = True,
 ) -> None:
+    # Strangers learn nothing about the order, not even its status
+    if not (
+        actor_role == "admin"
+        or (actor_role == "restaurant" and is_restaurant_owner)
+        or (actor_role == "customer" and is_order_customer)
+        or (actor_role == "rider" and is_assigned_rider)
+    ):
+        raise APIError(403, "FORBIDDEN", "You are not authorized to update this order")
+
     if current_status == next_status:
         raise APIError(
             409,
@@ -93,5 +103,9 @@ def validate_order_transition(
                 403,
                 "FORBIDDEN",
                 f"Only the assigned rider or admin can mark an order {next_status}",
+            )
+        if not has_rider:
+            raise APIError(
+                409, "RIDER_NOT_ASSIGNED", "No rider has accepted this order yet"
             )
         return

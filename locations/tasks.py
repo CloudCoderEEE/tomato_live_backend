@@ -1,12 +1,21 @@
 import logging
 
 from celery import shared_task
+from django.conf import settings
 
 from core.redis_client import RedisKeys, get_redis
 
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 200
+
+
+@shared_task(name="locations.tasks.worker_heartbeat")
+def worker_heartbeat() -> None:
+    """Scheduled by Beat, run by the worker: a fresh key proves both are alive."""
+    get_redis().set(
+        RedisKeys.WORKER_HEARTBEAT, "1", ex=settings.WORKER_HEARTBEAT_INTERVAL_SECONDS * 4
+    )
 
 
 @shared_task(name="locations.tasks.cleanup_expired_riders")

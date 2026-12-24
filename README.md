@@ -13,10 +13,14 @@ Production-grade order dispatch and live tracking backend built with **Python 3.
 ### Run Live Simulation
 ```bash
 python scripts/simulate.py \
-  --base-url [https://web-production-f19dc745.up.railway.app](https://web-production-f19dc745.up.railway.app) \
+  --base-url https://web-production-f19dc745.up.railway.app \
   --orders 50 --riders 25 --duration 30 \
   --webhook-secret "whsec_aiopen_r2_test"
+```
 
+---
+
+## Getting Started
 
 ### 1. Environment Configuration
 Copy `.env.example` to `.env` and fill in secrets (never commit `.env` or real secrets):
@@ -58,7 +62,7 @@ celery -A config beat --loglevel=info
 
 ### 4. Run Tests & Load Simulator
 ```bash
-# Full pytest unit + integration + concurrency suite
+# Full pytest unit + integration + concurrency suite (needs Postgres and Redis)
 pytest
 
 # Async load simulator (default: 200 orders, 100 riders, 120s)
@@ -83,13 +87,19 @@ python scripts/simulate.py --base-url http://localhost:8000 --orders 300 --rider
 | `JWT_SECRET` | HS256 secret for JWT auth | *(required in prod)* |
 | `JWT_ALGORITHM` | JWT signing algorithm | `HS256` |
 | `JWT_EXPIRES_HOURS` | JWT token lifetime in hours | `24` |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | First admin, created on boot (public sign-up cannot create admins) | *(unset)* |
+| `RUN_MODE` | `all`, `web`, `worker` or `beat` | `all` |
+| `UVICORN_WORKERS` / `CELERY_CONCURRENCY` | Process counts | `1` / `4` |
+| `LOG_LEVEL` | Root log level | `INFO` |
 | `PAYMENT_WEBHOOK_SECRET` | HMAC-SHA256 secret for `POST /api/payments/webhook` | Set to `<your-webhook-secret>` on deployment |
 | `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` | Max timestamp skew for webhook replay defense | `300` |
 | `ENABLE_EVAL_HOOKS` | Enable `POST /api/eval/actors` (`404` otherwise) | `true` on evaluation deployment |
 | `OFFER_TIMEOUT_SECONDS` | Dispatch offer expiration window | `30` |
 | `RIDER_ONLINE_TTL_SECONDS` | Rider heartbeat online TTL in Redis | `60` |
 | `DISPATCH_RADII_KM` | Expanding `GEOSEARCH` radii | `3,6,12` |
-| `DISPATCH_MAX_ATTEMPTS` | Max async dispatch retry attempts | `20` |
+| `DISPATCH_MAX_ATTEMPTS` | Quick retries before the sweep takes over (orders are never given up) | `20` |
+| `DISPATCH_SWEEP_INTERVAL_SECONDS` | How often Beat rescues waiting orders and lapsed offers | `10` |
+| `REJECT_COOLDOWN_SECONDS` | How long a rider who declined an order is not asked again | `120` |
 | `DISPATCH_RETRY_DELAY_SECONDS` | Delay between dispatch retries | `3` |
 | `AVG_CITY_SPEED_KMH` | Average rider speed for ETA calculation | `22` |
 | `ROAD_FACTOR` | Straight-line to road distance multiplier | `1.35` |
@@ -99,11 +109,12 @@ python scripts/simulate.py --base-url http://localhost:8000 --orders 300 --rider
 | `BATCH_MAX_DETOUR_KM` | Max customer detour for batched orders | `2.0` |
 | `SURGE_RADIUS_KM` | Zone radius for surge demand/supply ratio | `5.0` |
 | `RATE_LIMIT_ENABLED` | Enable Redis sliding-window rate limiter | `true` |
-| `RATE_LIMIT_DEFAULT_PER_MIN` | Base requests/min (scaled by role) | `300` |
+| `RATE_LIMIT_DEFAULT_PER_MIN` | Base requests/min (scaled by role) | `5000` |
 | `RATE_LIMIT_RIDER_LOCATION_PER_MIN` | High ceiling for GPS pings | `10000` |
 | `RATE_LIMIT_EVAL_PER_MIN` | High ceiling for eval actor seeding | `1000` |
+| `RATE_LIMIT_AUTH_PER_MIN` | Login / register attempts per IP | `60` |
 | `GEMINI_API_KEY` | Optional Gemini API key (`google-genai` tool calling) | `""` |
-| `GEMINI_MODEL` | Gemini model ID | `gemini-2.0-flash` |
+| `GEMINI_MODEL` | Gemini model ID | `gemini-flash-lite-latest` |
 | `OPENAI_API_KEY` | Optional OpenAI API key (tool calling) | `""` |
 | `OPENAI_MODEL` | OpenAI model ID | `gpt-4o-mini` |
 
@@ -157,6 +168,16 @@ curl -s -X POST "http://localhost:8000/api/orders/$ORDER_ID/status" \
 curl -N "http://localhost:8000/api/orders/$ORDER_ID/track?token=$CUSTOMER_TOKEN"
 ```
 
+| Event | Sent when | Main fields |
+|---|---|---|
+| `snapshot` | On connect | `status`, `payment_status`, `rider_location`, `rider_online`, `eta_seconds` |
+| `status_update` | Any status, payment or assignment change | `status`, `rider_id`, `rider_location`, `eta_seconds` |
+| `location_update` | Every ping from the assigned rider | `rider_location`, `status`, `eta_seconds` |
+| `eta_update` | Every ping from the assigned rider | `status`, `eta_seconds` |
+| `end` | After DELIVERED or CANCELLED; the server then closes the stream | `order_id` |
+
+Browsers reconnect automatically, so call `eventSource.close()` on `end`. A reconnect at any other time starts with a fresh `snapshot`.
+
 ### 6. Grounded AI Support (`POST /api/support/ask`)
 ```bash
 curl -s -X POST http://localhost:8000/api/support/ask \
@@ -164,6 +185,7 @@ curl -s -X POST http://localhost:8000/api/support/ask \
   -H "Content-Type: application/json" \
   -d "{\"order_id\":\"$ORDER_ID\",\"question\":\"Where is my order and why is it delayed?\"}" | jq
 ```
+`order_id` is optional and defaults to the customer's latest open order. Admins get the ops view of late orders and their reasons from `GET /api/support/delays?hours=24`.
 
 ---
 
@@ -172,15 +194,15 @@ curl -s -X POST http://localhost:8000/api/support/ask \
 - [x] **M1 — Auth, Validation & Uniform Error Format:** Custom Django `User` (4 roles), `PyJWT`, Pydantic v2 via Django Ninja, `APPEND_SLASH = False`, uniform `{ "error": { "code", "message", "details" } }` envelope, OpenAPI 3.0 Swagger UI at `GET /docs`, `GET /health`.
 - [x] **M2 — Orders & Strict State Machine:** `UniqueConstraint(idempotency_key, customer)` + `IntegrityError` replay safety, strict `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` + role-gated cancellation + atomic rider capacity release.
 - [x] **M3 — High-Frequency Rider Locations:** Single Redis pipeline (`GEOADD`, `SET EX 60`, `HSET`), Celery Beat stale member cleanup (`ZREM`), active order Pub/Sub fan-out.
-- [x] **M4 — Async Celery Dispatch & Concurrency Safety:** `transaction.on_commit(dispatch_order.delay)`, expanding `GEOSEARCH` (3/6/12 km), deterministic `select_for_update()` lock ordering (`Order -> RiderProfile -> OrderOffer`), 30s `handle_offer_timeout` re-dispatch.
+- [x] **M4 — Async Celery Dispatch & Concurrency Safety:** `transaction.on_commit(dispatch_order.delay)`, expanding `GEOSEARCH` (3/6/12 km), deterministic `select_for_update()` lock ordering (`Order -> RiderProfile -> OrderOffer`), 30s `handle_offer_timeout` re-dispatch, 10s sweep that rescues any waiting order.
 - [x] **M5 — Live Tracking & Dynamic ETA:** Async Django `StreamingHttpResponse` over Uvicorn ASGI using `redis.asyncio` Pub/Sub, `?token=<jwt>` or Bearer auth, immediate snapshot, 15s `: ping` keepalive, Haversine × 1.35 road factor @ 22 km/h + state buffer.
-- [x] **M6 — Signed Payment Webhooks & Payment Gate:** Raw `request.body` HMAC-SHA256 verification via `hmac.compare_digest`, 300s skew check, `WebhookEvent` PK deduplication, `409 PAYMENT_REQUIRED` gate before `ACCEPTED`.
-- [x] **M7 — Grounded AI Support:** Real tool-calling (`google-genai` Gemini / OpenAI `httpx` / deterministic tool-backed fallback), 4 strict backend tools, persisted `DelayClassification` analytics.
+- [x] **M6 — Signed Payment Webhooks & Payment Gate:** Raw `request.body` HMAC-SHA256 verification via `hmac.compare_digest`, 300s skew check, `WebhookEvent` PK deduplication, amount must equal the order total, `409 PAYMENT_REQUIRED` gate before `ACCEPTED`.
+- [x] **M7 — Grounded AI Support:** Real tool-calling (`google-genai` Gemini / OpenAI `httpx` / deterministic tool-backed fallback), 4 backend tools bound to the authorized order, LLM answers checked against the database before use, `DelayClassification` log plus `GET /api/support/delays` for ops.
 - [x] **Bonus 1 — Route-Compatible Order Batching:** Same/nearby restaurant (< 1km) & direction-aware drop-off detour (< 2km) with `batched = True`.
-- [x] **Bonus 2 — Surge-Aware Assignment:** Live 5km Redis GEO demand/supply ratio, `surge_multiplier` on orders, priority dispatch for longest-waiting/surge orders.
+- [x] **Bonus 2 — Surge-Aware Assignment:** Live 5km Redis GEO demand/supply ratio, `surge_multiplier` on orders, wider batching detour as surge rises, longest-waiting orders swept first.
 - [x] **Bonus 3 — Redis Sliding-Window Rate Limiting:** Role-aware sorted-set limiter with high ceilings on `/api/riders/:id/location` and `/api/eval/actors`.
 - [x] **G1 — Pytest Integration & Concurrency Suite:** Multi-threaded parallel offer accept tests, capacity race, timeout expiry, webhook security, idempotent concurrent orders, offline expiry, and grounded AI support.
-- [x] **G2 — Async Load Simulator:** `scripts/simulate.py` (`httpx.AsyncClient` + `asyncio`) verifying zero double assignments, capacity compliance, dispatch latency, and SSE streaming.
+- [x] **G2 — Async Load Simulator:** `scripts/simulate.py` (`httpx.AsyncClient` + `asyncio`) verifying zero double assignments, capacity compliance, READY-to-assigned latency, and SSE streaming.
 
 ---
 

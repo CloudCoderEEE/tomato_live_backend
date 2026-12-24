@@ -4,6 +4,10 @@ import time
 import hashlib
 import hmac
 
+# Tests must never call (or bill) a real LLM, whatever the local .env holds
+os.environ["GEMINI_API_KEY"] = ""
+os.environ["OPENAI_API_KEY"] = ""
+
 import pytest
 from django.test import Client
 

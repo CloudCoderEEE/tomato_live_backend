@@ -8,7 +8,7 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
-from core.exceptions import APIError
+from core.exceptions import APIError, INVALID_ID_ERRORS
 from core.redis_client import publish_tracking_event
 from orders.models import Order, PaymentStatus
 from payments.models import Payment, WebhookEvent
@@ -105,8 +105,25 @@ def process_payment_webhook(payload: dict[str, Any]) -> dict[str, Any]:
 
         try:
             order = Order.objects.select_for_update().get(id=order_id)
-        except (Order.DoesNotExist, ValueError) as exc:
+        except (Order.DoesNotExist, *INVALID_ID_ERRORS) as exc:
             raise APIError(404, "ORDER_NOT_FOUND", f"Order {order_id} not found") from exc
+
+        # A parallel delivery of this event may have finished while we waited for the lock
+        if WebhookEvent.objects.filter(event_id=event_id).exists():
+            return {
+                "received": True,
+                "duplicate": True,
+                "event_id": event_id,
+                "order_id": order_id,
+            }
+
+        if event_type == "payment.succeeded" and amount != order.total:
+            raise APIError(
+                400,
+                "AMOUNT_MISMATCH",
+                f"Paid amount {amount} does not match the order total {order.total}",
+                [{"amount": float(amount), "total": float(order.total)}],
+            )
 
         try:
             WebhookEvent.objects.create(
@@ -149,7 +166,7 @@ def process_payment_webhook(payload: dict[str, Any]) -> dict[str, Any]:
 
         def _publish() -> None:
             publish_tracking_event(
-                order_id,
+                str(order.id),
                 "status_update",
                 {
                     "order_id": order_id,

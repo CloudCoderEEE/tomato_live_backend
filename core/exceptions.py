@@ -1,5 +1,10 @@
 from typing import Any
 
+from django.core.exceptions import ValidationError as DjangoValidationError
+
+# What the ORM raises when a path/body id is not a UUID. Treat it like "not found".
+INVALID_ID_ERRORS = (ValueError, DjangoValidationError)
+
 
 def error_payload(
     code: str,

@@ -1,13 +1,23 @@
+from collections import Counter
+from datetime import datetime, timedelta
 from typing import Any
 
+from django.db.models import Count
 from django.utils import timezone
 
 from core.geo import calculate_eta_seconds, haversine_km
 from core.redis_client import RedisKeys, get_redis
 from dispatch.models import OfferStatus
 from orders.models import Order, OrderStatus, PaymentStatus
-from orders.services import get_rider_live_location
+from orders.services import get_rider_live_location, prep_elapsed_seconds
 from support.models import DelayClassification, DelayReasonCode
+
+# Normal minutes per stage; beyond these the stage counts as late
+ACCEPT_LIMIT_MIN = 5.0
+PREP_LIMIT_MIN = 15.0
+PICKUP_LIMIT_MIN = 12.0
+TRANSIT_LIMIT_MIN = 25.0
+OPS_ORDER_LIMIT = 500
 
 
 def get_order_details(order_id: str) -> dict[str, Any]:
@@ -55,6 +65,7 @@ def get_rider_live_location_and_eta(order_id: str) -> dict[str, Any]:
         dropoff_lng=order.dropoff_lng,
         rider_lat=rider_location["lat"] if rider_location else None,
         rider_lng=rider_location["lng"] if rider_location else None,
+        prep_elapsed_seconds=prep_elapsed_seconds(order),
     )
 
     dist_rest = (
@@ -141,88 +152,128 @@ def get_order_timeline_and_offers(order_id: str) -> dict[str, Any]:
     }
 
 
-def classify_delay_reason(order_id: str) -> dict[str, Any]:
-    """Tool 4: Classify structured ops delay reason and persist it in DelayClassification."""
-    order = Order.objects.prefetch_related("offers").get(id=order_id)
+def _minutes(start: datetime | None, end: datetime | None) -> float:
+    return max(0.0, (end - start).total_seconds() / 60.0) if start and end else 0.0
+
+
+def assess_delay(order: Order) -> dict[str, Any]:
+    """Classify why an order is (or was) late, from its timestamps and offers. No writes."""
     now = timezone.now()
     offers = list(order.offers.all())
+    expired = sum(1 for o in offers if o.status == OfferStatus.EXPIRED)
+    rejected = sum(1 for o in offers if o.status == OfferStatus.REJECTED)
+    pending = sum(1 for o in offers if o.status == OfferStatus.PENDING and o.expires_at > now)
 
-    expired_offers = sum(1 for o in offers if o.status == OfferStatus.EXPIRED)
-    rejected_offers = sum(1 for o in offers if o.status == OfferStatus.REJECTED)
-    pending_offers = sum(
-        1 for o in offers if o.status == OfferStatus.PENDING and o.expires_at > now
-    )
+    # Each stage runs until the next one starts, or until now / the end of the order
+    end = order.delivered_at or order.cancelled_at or now
+    to_accept = _minutes(order.created_at, order.accepted_at or end)
+    to_cook = _minutes(order.accepted_at, order.ready_at or end)
+    to_pick_up = _minutes(order.ready_at, order.picked_up_at or end)
+    to_deliver = _minutes(order.picked_up_at, end)
 
-    mins_created = (now - order.created_at).total_seconds() / 60.0
-    mins_accepted = (now - order.accepted_at).total_seconds() / 60.0 if order.accepted_at else 0.0
-    mins_ready = (now - order.ready_at).total_seconds() / 60.0 if order.ready_at else 0.0
-    mins_picked = (now - order.picked_up_at).total_seconds() / 60.0 if order.picked_up_at else 0.0
-
-    classification = DelayReasonCode.ON_TIME
-    reason = "Order is progressing within normal operational thresholds."
-
-    if order.status == OrderStatus.PLACED and order.payment_status != PaymentStatus.PAID:
-        classification = DelayReasonCode.PAYMENT_PENDING
-        reason = (
-            f"Order cannot be accepted by the restaurant because payment status is "
-            f"{order.payment_status}."
+    code, reason = DelayReasonCode.ON_TIME, "Every stage so far is within its normal time."
+    if order.status == OrderStatus.CANCELLED:
+        code = DelayReasonCode.ORDER_CANCELLED
+        reason = "The order was cancelled" + (
+            f": {order.cancel_reason}." if order.cancel_reason else "."
         )
-    elif order.status == OrderStatus.ACCEPTED and mins_accepted > 15.0:
-        classification = DelayReasonCode.RESTAURANT_PREP_DELAY
+    elif order.status == OrderStatus.PLACED and order.payment_status != PaymentStatus.PAID:
+        code = DelayReasonCode.PAYMENT_PENDING
         reason = (
-            f"Order has been in ACCEPTED (preparation) status for {mins_accepted:.1f} minutes "
-            "without transitioning to READY."
+            f"The restaurant cannot accept the order while its payment is {order.payment_status}."
         )
-    elif order.status == OrderStatus.READY and order.rider_id is None:
-        if expired_offers >= 1:
-            classification = DelayReasonCode.OFFER_TIMEOUTS
-            reason = (
-                f"{expired_offers} rider offer(s) expired after the 30s window "
-                f"({rejected_offers} rejected). Dispatch is retrying."
-            )
-        elif pending_offers == 0:
-            classification = DelayReasonCode.NO_RIDERS_AVAILABLE
-            reason = (
-                f"No eligible online rider is currently assigned or holds an active offer "
-                f"after {mins_ready:.1f} minutes in READY status."
-            )
-    elif order.status == OrderStatus.READY and order.rider_id is not None and mins_ready > 12.0:
-        classification = DelayReasonCode.RIDER_EN_ROUTE_DELAY
+    elif order.status == OrderStatus.READY and order.rider_id is None and expired:
+        code = DelayReasonCode.OFFER_TIMEOUTS
         reason = (
-            f"Assigned rider has not picked up the order {mins_ready:.1f} minutes "
-            "after it became READY."
+            f"{expired} rider offer(s) lapsed without an answer ({rejected} declined); "
+            "the order is being offered to other riders."
         )
-    elif order.status == OrderStatus.PICKED_UP and mins_picked > 25.0:
-        classification = DelayReasonCode.RIDER_EN_ROUTE_DELAY
-        reason = f"Order has been in transit for {mins_picked:.1f} minutes since pickup."
-
-    metrics = {
-        "status": order.status,
-        "payment_status": order.payment_status,
-        "minutes_since_created": round(mins_created, 2),
-        "minutes_since_accepted": round(mins_accepted, 2),
-        "minutes_since_ready": round(mins_ready, 2),
-        "minutes_since_pickup": round(mins_picked, 2),
-        "expired_offers": expired_offers,
-        "rejected_offers": rejected_offers,
-        "pending_offers": pending_offers,
-        "total_offers": len(offers),
-        "surge_multiplier": order.surge_multiplier,
-    }
-
-    logged = DelayClassification.objects.create(
-        order=order,
-        classification=classification,
-        reason=reason,
-        metrics=metrics,
-    )
+    elif order.status == OrderStatus.READY and order.rider_id is None and not pending:
+        code = DelayReasonCode.NO_RIDERS_AVAILABLE
+        reason = f"No rider has been available in the {to_pick_up:.1f} minutes since it was ready."
+    else:
+        # The stage that overran its normal time the most explains the delay
+        slow_pickup = (
+            DelayReasonCode.OFFER_TIMEOUTS if expired else DelayReasonCode.RIDER_EN_ROUTE_DELAY
+        )
+        stages = [
+            (to_accept - ACCEPT_LIMIT_MIN, DelayReasonCode.RESTAURANT_ACCEPT_DELAY,
+             f"The restaurant took {to_accept:.1f} minutes to accept the order."
+             if order.accepted_at else
+             f"The restaurant has not accepted the order after {to_accept:.1f} minutes."),
+            (to_cook - PREP_LIMIT_MIN, DelayReasonCode.RESTAURANT_PREP_DELAY,
+             f"Preparing the food took {to_cook:.1f} minutes."
+             if order.ready_at else
+             f"The food has been in preparation for {to_cook:.1f} minutes."),
+            (to_pick_up - PICKUP_LIMIT_MIN, slow_pickup,
+             f"The food waited {to_pick_up:.1f} minutes for pickup"
+             + (f" after {expired} rider offer(s) lapsed." if expired else ".")),
+            (to_deliver - TRANSIT_LIMIT_MIN, DelayReasonCode.RIDER_EN_ROUTE_DELAY,
+             f"The trip to the customer took {to_deliver:.1f} minutes."
+             if order.delivered_at else
+             f"The rider has been on the way for {to_deliver:.1f} minutes."),
+        ]
+        overrun, stage_code, stage_reason = max(stages, key=lambda x: x[0])
+        if overrun > 0:
+            code, reason = stage_code, stage_reason
 
     return {
         "order_id": str(order.id),
-        "classification": str(classification),
+        "classification": code.value,
         "reason": reason,
-        "metrics": metrics,
-        "logged_id": str(logged.id),
+        "metrics": {
+            "status": order.status,
+            "payment_status": order.payment_status,
+            "minutes_to_accept": round(to_accept, 2),
+            "minutes_to_cook": round(to_cook, 2),
+            "minutes_to_pick_up": round(to_pick_up, 2),
+            "minutes_to_deliver": round(to_deliver, 2),
+            "expired_offers": expired,
+            "rejected_offers": rejected,
+            "pending_offers": pending,
+            "total_offers": len(offers),
+            "surge_multiplier": order.surge_multiplier,
+        },
+    }
+
+
+def classify_delay_reason(order_id: str) -> dict[str, Any]:
+    """Tool 4: classify the delay and log it for ops whenever the verdict changes."""
+    order = Order.objects.prefetch_related("offers").get(id=order_id)
+    result = assess_delay(order)
+    latest = order.delay_classifications.order_by("-created_at").first()
+    if latest is None or latest.classification != result["classification"]:
+        DelayClassification.objects.create(
+            order=order,
+            classification=result["classification"],
+            reason=result["reason"],
+            metrics=result["metrics"],
+        )
+    return result
+
+
+def delay_report(hours: int) -> dict[str, Any]:
+    """Ops view: which open orders are late right now and why, plus recently logged reasons."""
+    open_orders = (
+        Order.objects.exclude(status__in=(OrderStatus.DELIVERED, OrderStatus.CANCELLED))
+        .prefetch_related("offers")
+        .order_by("created_at")
+    )
+    late = [
+        a
+        for a in map(assess_delay, open_orders[:OPS_ORDER_LIMIT])
+        if a["classification"] != DelayReasonCode.ON_TIME
+    ]
+    logged = (
+        DelayClassification.objects.filter(created_at__gte=timezone.now() - timedelta(hours=hours))
+        .values_list("classification")
+        .annotate(n=Count("id"))
+    )
+    return {
+        "late_now": dict(Counter(a["classification"] for a in late)),
+        "orders": late,
+        "logged": dict(logged),
+        "window_hours": hours,
     }
 
 
@@ -239,11 +290,7 @@ OPENAI_TOOL_SCHEMAS = [
         "function": {
             "name": "get_order_details",
             "description": "Fetch authoritative order status, payment status, total, restaurant, dropoff, and timestamps.",
-            "parameters": {
-                "type": "object",
-                "properties": {"order_id": {"type": "string"}},
-                "required": ["order_id"],
-            },
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -251,11 +298,7 @@ OPENAI_TOOL_SCHEMAS = [
         "function": {
             "name": "get_rider_live_location_and_eta",
             "description": "Fetch assigned rider online heartbeat, live GPS coordinates from Redis, distances, and ETA.",
-            "parameters": {
-                "type": "object",
-                "properties": {"order_id": {"type": "string"}},
-                "required": ["order_id"],
-            },
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -263,11 +306,7 @@ OPENAI_TOOL_SCHEMAS = [
         "function": {
             "name": "get_order_timeline_and_offers",
             "description": "Fetch order transition events and all dispatch offers with statuses.",
-            "parameters": {
-                "type": "object",
-                "properties": {"order_id": {"type": "string"}},
-                "required": ["order_id"],
-            },
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -275,11 +314,7 @@ OPENAI_TOOL_SCHEMAS = [
         "function": {
             "name": "classify_delay_reason",
             "description": "Classify and persist the structured ops delay reason in DelayClassification table.",
-            "parameters": {
-                "type": "object",
-                "properties": {"order_id": {"type": "string"}},
-                "required": ["order_id"],
-            },
+            "parameters": {"type": "object", "properties": {}},
         },
     },
 ]

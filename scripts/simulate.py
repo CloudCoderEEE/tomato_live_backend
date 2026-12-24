@@ -18,6 +18,7 @@ import hmac
 import json
 import os
 import random
+import ssl
 import time
 import uuid
 from collections import Counter
@@ -113,7 +114,9 @@ async def rider_offer_loop(
     rider_active_counts: Counter,
     metrics: dict,
     lock: asyncio.Lock,
+    ready_at: dict[str, float],
 ) -> None:
+    deliveries: set[asyncio.Task] = set()
     headers = {"Authorization": f"Bearer {rider['token']}"}
     while not stop_event.is_set():
         try:
@@ -134,34 +137,22 @@ async def rider_offer_loop(
                             if oid in assigned_orders:
                                 metrics["double_assignments"] += 1
                             assigned_orders[oid] = rider["id"]
+                            if oid in ready_at:
+                                metrics["dispatch_latencies_ms"].append(
+                                    round((time.monotonic() - ready_at[oid]) * 1000, 1)
+                                )
                             rider_active_counts[rider["id"]] += 1
                             if data.get("active_order_count", 0) > rider["capacity"]:
                                 metrics["capacity_overflows"] += 1
                         metrics["offers_accepted"] += 1
 
-                        # Simulate pickup & delivery quickly to free capacity
-                        await asyncio.sleep(random.uniform(0.3, 1.0))
-                        await post_with_retry(
-                            client,
-                            f"/api/orders/{oid}/status",
-                            json={"status": "PICKED_UP"},
-                            headers=headers,
-                            max_attempts=3,
+                        # Deliver in the background: the rider keeps polling, so riders really
+                        # do carry several orders at once and capacity is put to the test
+                        task = asyncio.create_task(
+                            deliver(client, oid, rider["id"], headers, rider_active_counts, metrics)
                         )
-                        await asyncio.sleep(random.uniform(0.3, 1.0))
-                        d_resp = await post_with_retry(
-                            client,
-                            f"/api/orders/{oid}/status",
-                            json={"status": "DELIVERED"},
-                            headers=headers,
-                            max_attempts=3,
-                        )
-                        if d_resp.status_code == 200:
-                            metrics["orders_delivered"] += 1
-                            async with lock:
-                                rider_active_counts[rider["id"]] = max(
-                                    0, rider_active_counts[rider["id"]] - 1
-                                )
+                        deliveries.add(task)
+                        task.add_done_callback(deliveries.discard)
                     elif acc.status_code == 409:
                         metrics["offer_conflicts_409"] += 1
         except Exception:
@@ -171,6 +162,27 @@ async def rider_offer_loop(
             await asyncio.wait_for(stop_event.wait(), timeout=0.6)
         except asyncio.TimeoutError:
             pass
+    await asyncio.gather(*deliveries, return_exceptions=True)
+
+
+async def deliver(
+    client: httpx.AsyncClient,
+    oid: str,
+    rider_id: str,
+    headers: dict,
+    rider_active_counts: Counter,
+    metrics: dict,
+) -> None:
+    for status in ("PICKED_UP", "DELIVERED"):
+        await asyncio.sleep(random.uniform(1.0, 6.0))
+        resp = await post_with_retry(
+            client, f"/api/orders/{oid}/status", json={"status": status}, headers=headers
+        )
+        if resp.status_code != 200:
+            metrics["error_reasons"][f"{status.lower()}_http_{resp.status_code}"] += 1
+            return
+    metrics["orders_delivered"] += 1
+    rider_active_counts[rider_id] -= 1
 
 
 async def sse_probe(
@@ -222,6 +234,7 @@ async def run_simulation(args: argparse.Namespace) -> None:
         "error_reasons": Counter(),
     }
     assigned_orders: dict[str, str] = {}
+    ready_at: dict[str, float] = {}
     rider_active_counts: Counter = Counter()
     lock = asyncio.Lock()
     stop_event = asyncio.Event()
@@ -252,20 +265,28 @@ async def run_simulation(args: argparse.Namespace) -> None:
         restaurants = actors["restaurants"]
         customers = actors["customers"]
 
+        # One small client per rider, like real phones. A single pool shared by hundreds of
+        # coroutines makes httpx itself the bottleneck and distorts the measured latency.
+        tls = ssl.create_default_context()
+        rider_clients = [
+            httpx.AsyncClient(base_url=args.base_url, timeout=timeout, verify=tls) for _ in riders
+        ]
+
         # Start rider ping and offer polling loops
         bg_tasks = [
             asyncio.create_task(
-                rider_ping_loop(client, r, base_lat, base_lng, stop_event, metrics)
+                rider_ping_loop(rc, r, base_lat, base_lng, stop_event, metrics)
             )
-            for r in riders
+            for rc, r in zip(rider_clients, riders)
         ]
         bg_tasks.extend(
             asyncio.create_task(
                 rider_offer_loop(
-                    client, r, stop_event, assigned_orders, rider_active_counts, metrics, lock
+                    rc, r, stop_event, assigned_orders, rider_active_counts, metrics, lock,
+                    ready_at,
                 )
             )
-            for r in riders
+            for rc, r in zip(rider_clients, riders)
         )
 
         # Create -> Pay -> Accept -> Ready orders spread across duration
@@ -343,7 +364,6 @@ async def run_simulation(args: argparse.Namespace) -> None:
                 metrics["orders_paid"] += 1
 
                 # ACCEPTED -> READY (triggers async Celery dispatch)
-                t0 = time.monotonic()
                 acc_resp = await post_with_retry(
                     client,
                     f"/api/orders/{oid}/status",
@@ -354,6 +374,7 @@ async def run_simulation(args: argparse.Namespace) -> None:
                 if acc_resp.status_code != 200:
                     metrics["error_reasons"][f"accept_http_{acc_resp.status_code}"] += 1
                     return
+                ready_at[oid] = time.monotonic()
                 rd = await post_with_retry(
                     client,
                     f"/api/orders/{oid}/status",
@@ -363,7 +384,6 @@ async def run_simulation(args: argparse.Namespace) -> None:
                 )
                 if rd.status_code == 200:
                     metrics["orders_ready"] += 1
-                    metrics["dispatch_latencies_ms"].append(round((time.monotonic() - t0) * 1000, 1))
                 else:
                     metrics["error_reasons"][f"ready_http_{rd.status_code}"] += 1
             except Exception as exc:
@@ -385,6 +405,7 @@ async def run_simulation(args: argparse.Namespace) -> None:
 
         stop_event.set()
         await asyncio.gather(*bg_tasks, return_exceptions=True)
+        await asyncio.gather(*(rc.aclose() for rc in rider_clients))
 
     latencies = sorted(metrics["dispatch_latencies_ms"])
     p50 = latencies[len(latencies) // 2] if latencies else 0
@@ -397,11 +418,14 @@ async def run_simulation(args: argparse.Namespace) -> None:
     print(f"Rider GPS pings OK / ERR: {metrics['pings_ok']} / {metrics['pings_err']}")
     print(f"Offers accepted / 409 conflicts: {metrics['offers_accepted']} / {metrics['offer_conflicts_409']}")
     print(f"SSE events received (sampled): {metrics['sse_events']}")
-    print(f"Dispatch enqueue latency p50 / p95: {p50} ms / {p95} ms")
+    print(f"READY -> rider assigned p50 / p95: {p50} ms / {p95} ms")
     print(f"Double assignments: {metrics['double_assignments']}")
     print(f"Capacity overflows: {metrics['capacity_overflows']}")
     if metrics["error_reasons"]:
         print(f"Error breakdown: {dict(metrics['error_reasons'])}")
+
+    undelivered = metrics["orders_ready"] - metrics["orders_delivered"]
+    print(f"Orders ready but not delivered when time ran out: {undelivered}")
 
     if metrics["double_assignments"] > 0 or metrics["capacity_overflows"] > 0:
         raise SystemExit(1)

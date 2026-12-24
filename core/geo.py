@@ -3,6 +3,7 @@ import math
 from django.conf import settings
 
 EARTH_RADIUS_KM = 6371.0
+MAX_LAT = 85.05  # Redis GEO rejects latitudes beyond +/-85.05112878
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -41,8 +42,9 @@ def calculate_eta_seconds(
     dropoff_lng: float,
     rider_lat: float | None = None,
     rider_lng: float | None = None,
+    prep_elapsed_seconds: float = 0.0,
 ) -> int:
-    """State-aware dynamic ETA calculation in seconds."""
+    """State-aware dynamic ETA in seconds. Kitchen time already spent is subtracted."""
     if status in ("DELIVERED", "CANCELLED"):
         return 0
     rest_to_drop = estimate_travel_seconds(
@@ -51,7 +53,7 @@ def calculate_eta_seconds(
     if status == "PLACED":
         return 12 * 60 + rest_to_drop
     if status == "ACCEPTED":
-        return 8 * 60 + rest_to_drop
+        return max(2 * 60, 8 * 60 - int(prep_elapsed_seconds)) + rest_to_drop
     if status == "READY":
         if rider_lat is not None and rider_lng is not None:
             rider_to_rest = estimate_travel_seconds(
@@ -75,6 +77,7 @@ def calculate_batch_detour_km(
     new_rest_lng: float,
     new_drop_lat: float,
     new_drop_lng: float,
+    max_detour_km: float | None = None,
 ) -> dict[str, float | bool]:
     """
     Direction-aware route-compatible batching check.
@@ -101,9 +104,10 @@ def calculate_batch_detour_km(
     detour_b = max(seq_b_new - base_new, seq_b_existing - base_existing)
 
     detour_km = max(0.0, min(detour_a, detour_b))
+    limit_km = settings.BATCH_MAX_DETOUR_KM if max_detour_km is None else max_detour_km
     compatible = (
         rest_dist <= settings.BATCH_MAX_RESTAURANT_DISTANCE_KM
-        and detour_km <= settings.BATCH_MAX_DETOUR_KM
+        and detour_km <= limit_km
     )
     return {
         "restaurant_distance_km": round(rest_dist, 3),

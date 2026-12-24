@@ -1,9 +1,11 @@
 from ninja import Schema
 from pydantic import Field
 
+from core.geo import MAX_LAT
+
 
 class NearCoord(Schema):
-    lat: float = Field(..., ge=-90, le=90)
+    lat: float = Field(..., ge=-MAX_LAT, le=MAX_LAT)
     lng: float = Field(..., ge=-180, le=180)
 
 

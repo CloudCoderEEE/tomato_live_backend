@@ -1,47 +1,51 @@
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.http import HttpRequest
 from ninja import Router, Status
 
 from accounts.models import RestaurantProfile, RiderProfile, User, UserRole
-from accounts.schemas import AuthOut, LoginIn, RegisterIn
+from accounts.schemas import AuthOut, LoginIn, MeOut, RegisterIn
 from core.auth import create_jwt_token, jwt_auth
 from core.exceptions import APIError
+from core.schemas import errors
 
 router = Router(tags=["Auth"])
 
 
-@router.post("/register", response={201: AuthOut})
+@router.post("/register", response={201: AuthOut, **errors(400, 409)})
 def register(request: HttpRequest, payload: RegisterIn):
     email = payload.email.lower()
     if User.objects.filter(email=email).exists():
         raise APIError(409, "EMAIL_EXISTS", "An account with this email already exists")
 
-    with transaction.atomic():
-        user = User.objects.create_user(
-            email=email,
-            password=payload.password,
-            name=payload.name,
-            role=payload.role,
-        )
-        actor_id: str | None = None
-        if payload.role == UserRole.RESTAURANT:
-            rest = RestaurantProfile.objects.create(
-                user=user,
+    try:
+        with transaction.atomic():
+            user = User.objects.create_user(
+                email=email,
+                password=payload.password,
                 name=payload.name,
-                lat=payload.lat if payload.lat is not None else 12.9716,
-                lng=payload.lng if payload.lng is not None else 77.5946,
-                address=payload.address,
+                role=payload.role,
             )
-            actor_id = str(rest.id)
-        elif payload.role == UserRole.RIDER:
-            rider = RiderProfile.objects.create(
-                user=user,
-                name=payload.name,
-                capacity=payload.capacity,
-                last_lat=payload.lat,
-                last_lng=payload.lng,
-            )
-            actor_id = str(rider.id)
+            actor_id: str | None = None
+            if payload.role == UserRole.RESTAURANT:
+                rest = RestaurantProfile.objects.create(
+                    user=user,
+                    name=payload.name,
+                    lat=payload.lat if payload.lat is not None else 12.9716,
+                    lng=payload.lng if payload.lng is not None else 77.5946,
+                    address=payload.address,
+                )
+                actor_id = str(rest.id)
+            elif payload.role == UserRole.RIDER:
+                rider = RiderProfile.objects.create(
+                    user=user,
+                    name=payload.name,
+                    capacity=payload.capacity,
+                    last_lat=payload.lat,
+                    last_lng=payload.lng,
+                )
+                actor_id = str(rider.id)
+    except IntegrityError as exc:  # two sign-ups raced past the check above
+        raise APIError(409, "EMAIL_EXISTS", "An account with this email already exists") from exc
 
     token = create_jwt_token(str(user.id), user.role, user.email, actor_id=actor_id)
     return Status(201, {
@@ -56,7 +60,7 @@ def register(request: HttpRequest, payload: RegisterIn):
     })
 
 
-@router.post("/login", response={200: AuthOut})
+@router.post("/login", response={200: AuthOut, **errors(400, 401)})
 def login(request: HttpRequest, payload: LoginIn):
     email = payload.email.lower()
     try:
@@ -64,7 +68,7 @@ def login(request: HttpRequest, payload: LoginIn):
     except User.DoesNotExist as exc:
         raise APIError(401, "INVALID_CREDENTIALS", "Invalid email or password") from exc
 
-    if not user.check_password(payload.password):
+    if not user.check_password(payload.password) or not user.is_active:
         raise APIError(401, "INVALID_CREDENTIALS", "Invalid email or password")
 
     actor_id: str | None = None
@@ -86,7 +90,7 @@ def login(request: HttpRequest, payload: LoginIn):
     }
 
 
-@router.get("/me", auth=jwt_auth)
+@router.get("/me", auth=jwt_auth, response={200: MeOut, **errors(401, 404)})
 def me(request: HttpRequest):
     user_id = request.auth.get("sub")
     try:

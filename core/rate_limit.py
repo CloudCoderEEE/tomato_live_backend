@@ -47,6 +47,8 @@ def _resolve_policy(request: HttpRequest) -> tuple[str, int] | None:
         return f"loc:{actor_key}", settings.RATE_LIMIT_RIDER_LOCATION_PER_MIN
     if path == "/api/eval/actors":
         return f"eval:{actor_key}", settings.RATE_LIMIT_EVAL_PER_MIN
+    if path in ("/api/auth/login", "/api/auth/register"):  # password guessing
+        return f"auth:{_get_client_ip(request)}", settings.RATE_LIMIT_AUTH_PER_MIN
     if path == "/api/payments/webhook":
         return f"webhook:{_get_client_ip(request)}", max(settings.RATE_LIMIT_EVAL_PER_MIN, 2000)
 

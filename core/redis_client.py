@@ -19,6 +19,7 @@ ACTIVE_ORDER_CACHE_TTL_SECONDS = 86_400
 class RedisKeys:
     RIDERS_GEO = "riders:geo"
     READY_ORDERS_GEO = "orders:ready:geo"
+    WORKER_HEARTBEAT = "health:worker"
 
     @staticmethod
     def rider_online(rider_id: str) -> str:

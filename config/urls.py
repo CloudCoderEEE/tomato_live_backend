@@ -7,13 +7,14 @@ from django.urls import path
 
 from config.api import api
 from core.exceptions import error_payload
-from core.redis_client import get_redis
+from core.redis_client import RedisKeys, get_redis
 from tracking.views import track_order_sse
 
 
 def health_check(request: HttpRequest) -> JsonResponse:
     postgres_ok = False
     redis_ok = False
+    worker_ok = False
     try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1")
@@ -24,16 +25,19 @@ def health_check(request: HttpRequest) -> JsonResponse:
 
     try:
         redis_ok = bool(get_redis().ping())
+        worker_ok = bool(get_redis().exists(RedisKeys.WORKER_HEARTBEAT))
     except Exception:
         redis_ok = False
 
     healthy = postgres_ok and redis_ok
     return JsonResponse(
         {
-            "status": "ok" if healthy else "degraded",
+            "status": "ok" if healthy and worker_ok else "degraded",
             "service": "tomato-live",
             "postgres": "ok" if postgres_ok else "error",
             "redis": "ok" if redis_ok else "error",
+            # Reported but not a 503: the web tier still serves while the worker restarts
+            "dispatch_worker": "ok" if worker_ok else "no recent heartbeat",
             "eval_hooks_enabled": os.environ.get("ENABLE_EVAL_HOOKS") == "true",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         },

@@ -398,6 +398,56 @@ def test_accept_after_timeout_rejected_and_redispatch(api_client: Client, eval_e
     assert pending_offer.status == OfferStatus.EXPIRED
 
 
+def test_late_offer_accept_triggers_redispatch_and_timeout_is_noop(
+    api_client: Client, eval_enabled
+):
+    from dispatch.tasks import handle_offer_timeout
+
+    actors = _create_actors(api_client, riders=2, restaurants=1, customers=1, capacity=2)
+    rest_id = actors["restaurants"][0]["id"]
+    cust_id = actors["customers"][0]["id"]
+    rider_a = actors["riders"][0]
+
+    order = Order.objects.create(
+        customer_id=cust_id,
+        restaurant_id=rest_id,
+        idempotency_key=f"late-exp-{uuid.uuid4().hex}",
+        status=OrderStatus.READY,
+        payment_status=PaymentStatus.PAID,
+        total=27.50,
+        dropoff_lat=12.98,
+        dropoff_lng=77.60,
+        ready_at=timezone.now(),
+    )
+    expired_offer = OrderOffer.objects.create(
+        order=order,
+        rider_id=rider_a["id"],
+        status=OfferStatus.PENDING,
+        expires_at=timezone.now() - timedelta(seconds=5),
+    )
+
+    with patch("dispatch.tasks.dispatch_order.delay") as mock_delay:
+        with pytest.raises(APIError) as exc_info:
+            accept_offer(rider_a["id"], str(expired_offer.id))
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.code == "OFFER_EXPIRED"
+
+        expired_offer.refresh_from_db()
+        assert expired_offer.status == OfferStatus.EXPIRED
+
+        mock_delay.assert_called_once()
+        args, kwargs = mock_delay.call_args
+        assert args[0] == str(order.id)
+        assert kwargs["attempt"] == len(kwargs["excluded_rider_ids"]) + 1
+        assert str(rider_a["id"]) in kwargs["excluded_rider_ids"]
+
+        mock_delay.reset_mock()
+        timeout_outcome = handle_offer_timeout(str(expired_offer.id))
+        assert timeout_outcome == {"action": "already_resolved", "status": OfferStatus.EXPIRED}
+        mock_delay.assert_not_called()
+
+
 def test_grounded_ai_support_and_delay_classification(api_client: Client, eval_enabled):
     actors = _create_actors(api_client, riders=1, restaurants=1, customers=1)
     cust_token = actors["customers"][0]["token"]

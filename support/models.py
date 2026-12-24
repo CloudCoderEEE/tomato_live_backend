@@ -5,10 +5,12 @@ from django.db import models
 
 class DelayReasonCode(models.TextChoices):
     PAYMENT_PENDING = "PAYMENT_PENDING", "Payment Pending"
+    RESTAURANT_ACCEPT_DELAY = "RESTAURANT_ACCEPT_DELAY", "Restaurant Accept Delay"
     RESTAURANT_PREP_DELAY = "RESTAURANT_PREP_DELAY", "Restaurant Prep Delay"
     NO_RIDERS_AVAILABLE = "NO_RIDERS_AVAILABLE", "No Riders Available"
     OFFER_TIMEOUTS = "OFFER_TIMEOUTS", "Offer Timeouts"
     RIDER_EN_ROUTE_DELAY = "RIDER_EN_ROUTE_DELAY", "Rider En Route Delay"
+    ORDER_CANCELLED = "ORDER_CANCELLED", "Order Cancelled"
     ON_TIME = "ON_TIME", "On Time"
 
 
