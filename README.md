@@ -3,8 +3,20 @@
 Production-grade order dispatch and live tracking backend built with **Python 3.12+**, **Django 5.2 LTS**, **Django Ninja** (OpenAPI 3.0 Swagger UI at `GET /docs`), **Uvicorn ASGI**, **PostgreSQL**, **Redis**, and **Celery** — designed to handle **50,000 orders/day** in one city with strict concurrency safety, real-time SSE tracking, HMAC-signed payment webhooks, and tool-grounded AI support.
 
 ---
+## Live Deployment (Railway)
 
-## Quick Setup & Local Run
+- **Base URL:** `https://web-production-f19dc745.up.railway.app`
+- **Interactive OpenAPI 3.0 Docs:** `https://web-production-f19dc745.up.railway.app/docs`
+- **OpenAPI JSON Schema:** `https://web-production-f19dc745.up.railway.app/openapi.json`
+- **Health Check:** `https://web-production-f19dc745.up.railway.app/health`
+
+### Run Live Simulation
+```bash
+python scripts/simulate.py \
+  --base-url [https://web-production-f19dc745.up.railway.app](https://web-production-f19dc745.up.railway.app) \
+  --orders 50 --riders 25 --duration 30 \
+  --webhook-secret "whsec_aiopen_r2_test"
+
 
 ### 1. Environment Configuration
 Copy `.env.example` to `.env` and fill in secrets (never commit `.env` or real secrets):
