@@ -207,7 +207,7 @@ def test_only_rider_is_asked_again_after_missing_the_window(api_client, eval_ena
 
 def test_sweep_rescues_orders_whose_tasks_were_lost(api_client, eval_enabled, no_queue, settings):
     a = _create_actors(api_client, riders=1)
-    old = timezone.now() - timedelta(minutes=10)
+    old = timezone.now() - timedelta(minutes=5)
     lapsed, forgotten = ready_order(a, ready_at=old), ready_order(a, ready_at=old)
     offer = OrderOffer.objects.create(order=lapsed, rider_id=a["riders"][0]["id"], expires_at=old)
     held = ready_order(a, ready_at=old)
@@ -225,6 +225,21 @@ def test_sweep_rescues_orders_whose_tasks_were_lost(api_client, eval_enabled, no
     last = run_dispatch_order(str(forgotten.id), attempt=settings.DISPATCH_MAX_ATTEMPTS)
     assert last["action"] == "left_for_sweep"
     no_queue.apply_async.assert_not_called()
+
+
+def test_abandoned_order_stops_taking_riders_and_is_flagged_to_ops(
+    api_client, eval_enabled, no_queue
+):
+    a = _create_actors(api_client, riders=1)
+    order = ready_order(a, ready_at=timezone.now() - timedelta(minutes=11))
+    assert run_dispatch_sweep()["orders_redispatched"] == 0
+    assert run_dispatch_order(str(order.id))["action"] == "escalated_to_ops"
+    assert not OrderOffer.objects.exists()
+
+    report = api_client.get(
+        "/api/support/delays", HTTP_AUTHORIZATION=f"Bearer {admin_token()}"
+    ).json()
+    assert "operations team" in report["orders"][0]["reason"]
 
 
 def test_parallel_dispatch_never_over_offers_a_rider(api_client, eval_enabled, no_queue):

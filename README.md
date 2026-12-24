@@ -118,7 +118,8 @@ python scripts/simulate.py --base-url http://localhost:8000 --orders 300 --rider
 | `OFFER_TIMEOUT_SECONDS` | Dispatch offer expiration window | `30` |
 | `RIDER_ONLINE_TTL_SECONDS` | Rider heartbeat online TTL in Redis | `60` |
 | `DISPATCH_RADII_KM` | Expanding `GEOSEARCH` radii | `3,6,12` |
-| `DISPATCH_MAX_ATTEMPTS` | Quick retries before the sweep takes over (orders are never given up) | `20` |
+| `DISPATCH_MAX_ATTEMPTS` | Quick retries before the sweep takes over | `20` |
+| `DISPATCH_MAX_WAIT_SECONDS` | How long a ready order keeps being offered before it is left to ops | `600` |
 | `DISPATCH_SWEEP_INTERVAL_SECONDS` | How often Beat rescues waiting orders and lapsed offers | `10` |
 | `REJECT_COOLDOWN_SECONDS` | How long a rider who declined an order is not asked again | `120` |
 | `DISPATCH_RETRY_DELAY_SECONDS` | Delay between dispatch retries | `3` |
@@ -215,7 +216,7 @@ curl -s -X POST http://localhost:8000/api/support/ask \
 - [x] **M1 — Auth, Validation & Uniform Error Format:** Custom Django `User` (4 roles), `PyJWT`, Pydantic v2 via Django Ninja, `APPEND_SLASH = False`, uniform `{ "error": { "code", "message", "details" } }` envelope, OpenAPI 3.0 Swagger UI at `GET /docs`, `GET /health`.
 - [x] **M2 — Orders & Strict State Machine:** `UniqueConstraint(idempotency_key, customer)` + `IntegrityError` replay safety, strict `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` + role-gated cancellation + atomic rider capacity release.
 - [x] **M3 — High-Frequency Rider Locations:** Single Redis pipeline (`GEOADD`, `SET EX 60`, `HSET`), Celery Beat stale member cleanup (`ZREM`), active order Pub/Sub fan-out.
-- [x] **M4 — Async Celery Dispatch & Concurrency Safety:** `transaction.on_commit(dispatch_order.delay)`, expanding `GEOSEARCH` (3/6/12 km), deterministic `select_for_update()` lock ordering (`Order -> RiderProfile -> OrderOffer`), 30s `handle_offer_timeout` re-dispatch, 10s sweep that rescues any waiting order.
+- [x] **M4 — Async Celery Dispatch & Concurrency Safety:** `transaction.on_commit(dispatch_order.delay)`, expanding `GEOSEARCH` (3/6/12 km), deterministic `select_for_update()` lock ordering (`Order -> RiderProfile -> OrderOffer`), 30s `handle_offer_timeout` re-dispatch, 10s sweep that rescues waiting orders for up to 10 minutes, then flags them to ops.
 - [x] **M5 — Live Tracking & Dynamic ETA:** Async Django `StreamingHttpResponse` over Uvicorn ASGI using `redis.asyncio` Pub/Sub, `?token=<jwt>` or Bearer auth, immediate snapshot, 15s `: ping` keepalive, Haversine × 1.35 road factor @ 22 km/h + state buffer.
 - [x] **M6 — Signed Payment Webhooks & Payment Gate:** Raw `request.body` HMAC-SHA256 verification via `hmac.compare_digest`, 300s skew check, `WebhookEvent` PK deduplication, amount must equal the order total, `409 PAYMENT_REQUIRED` gate before `ACCEPTED`.
 - [x] **M7 — Grounded AI Support:** Real tool-calling (`google-genai` Gemini / OpenAI `httpx` / deterministic tool-backed fallback), 4 backend tools bound to the authorized order, LLM answers checked against the database before use, `DelayClassification` log plus `GET /api/support/delays` for ops.

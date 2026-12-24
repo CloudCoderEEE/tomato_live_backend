@@ -2,6 +2,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any
 
+from django.conf import settings
 from django.db.models import Count
 from django.utils import timezone
 
@@ -181,6 +182,17 @@ def assess_delay(order: Order) -> dict[str, Any]:
         code = DelayReasonCode.PAYMENT_PENDING
         reason = (
             f"The restaurant cannot accept the order while its payment is {order.payment_status}."
+        )
+    elif (
+        order.status == OrderStatus.READY
+        and order.rider_id is None
+        and not pending
+        and to_pick_up * 60 > settings.DISPATCH_MAX_WAIT_SECONDS
+    ):
+        code = DelayReasonCode.OFFER_TIMEOUTS if expired else DelayReasonCode.NO_RIDERS_AVAILABLE
+        reason = (
+            f"No rider accepted the order in {to_pick_up:.1f} minutes ({expired} offer(s) lapsed); "
+            "automatic dispatch has stopped and our operations team needs to step in."
         )
     elif order.status == OrderStatus.READY and order.rider_id is None and expired:
         code = DelayReasonCode.OFFER_TIMEOUTS

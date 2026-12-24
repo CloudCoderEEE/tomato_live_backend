@@ -95,7 +95,7 @@ Tomato Live enforces strict **zero double assignments** and **zero capacity over
 
 **Who gets the offer.** Riders inside 3, then 6, then 12 km, nearest first. Idle riders and route-compatible batches come first, then riders with spare capacity. Riders already asked are asked again only when nobody else can take the order; one who declined is left alone for 2 minutes.
 
-**Nothing is stranded.** The queue makes dispatch fast, but PostgreSQL is the source of truth. Every 10 seconds `sweep_dispatch` expires lapsed offers and re-dispatches any `READY` order with no rider and no live offer, oldest first. That covers lost tasks, worker restarts and long rider shortages.
+**Nothing is stranded silently.** The queue makes dispatch fast, but PostgreSQL is the source of truth. Every 10 seconds `sweep_dispatch` expires lapsed offers and re-dispatches any `READY` order with no rider and no live offer, oldest first. That covers lost tasks, worker restarts and rider shortages. After 10 minutes (`DISPATCH_MAX_WAIT_SECONDS`) automatic offers stop, so abandoned orders cannot use up rider capacity that fresh ones need. The order then shows up in `GET /api/support/delays` until the restaurant or an admin cancels it.
 
 ### 2. Exact Behavior When a Rider Accepts an Offer After the 30-Second Timeout
 
@@ -146,6 +146,7 @@ Delay reasons compare each stage (accept, cook, pickup, transit) with its normal
 
 ### 6. Known Limits
 
+- An order that reaches the 10-minute dispatch limit can only be cancelled; there is no manual re-dispatch endpoint yet.
 - The ETA of a batched order does not include the rider's other stop.
 - Cancelling a paid order does not trigger a refund; the mock provider has no refund call.
 - Reusing an `Idempotency-Key` with a different body returns the original order rather than an error.

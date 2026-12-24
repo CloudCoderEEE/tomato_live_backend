@@ -213,6 +213,10 @@ def run_dispatch_order(
         return {"action": "order_not_dispatchable"}
 
     now = timezone.now()
+    max_wait = timedelta(seconds=settings.DISPATCH_MAX_WAIT_SECONDS)
+    if order.ready_at and now - order.ready_at > max_wait:
+        return {"action": "escalated_to_ops"}
+
     offers = list(order.offers.order_by("created_at"))
     for off in offers:
         if off.status == OfferStatus.PENDING and off.expires_at > now:
@@ -249,7 +253,8 @@ def run_dispatch_sweep() -> dict[str, int]:
     Safety net (Celery Beat). Postgres, not the queue, is the source of truth, so orders
     survive lost tasks, worker restarts and long rider shortages: lapsed offers are
     expired, and every READY order without a rider or a live offer is dispatched again,
-    longest-waiting first.
+    longest-waiting first. Orders older than DISPATCH_MAX_WAIT_SECONDS are left to ops
+    (GET /api/support/delays), so abandoned ones do not take riders from fresh ones.
     """
     from dispatch.tasks import dispatch_order
 
@@ -268,6 +273,7 @@ def run_dispatch_sweep() -> dict[str, int]:
         status=OrderStatus.READY,
         rider__isnull=True,
         ready_at__lt=now - timedelta(seconds=5),
+        ready_at__gte=now - timedelta(seconds=settings.DISPATCH_MAX_WAIT_SECONDS),
     ).order_by("ready_at")
     ids = [str(i) for i in waiting.values_list("id", flat=True)[:SWEEP_LIMIT]]
     for oid in ids:

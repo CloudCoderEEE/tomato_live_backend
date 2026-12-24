@@ -35,6 +35,7 @@ def health_check(request: HttpRequest) -> JsonResponse:
         {
             "status": "ok" if healthy and worker_ok else "degraded",
             "service": "tomato-live",
+            "version": os.environ.get("RAILWAY_GIT_COMMIT_SHA", "")[:7] or "local",
             "postgres": "ok" if postgres_ok else "error",
             "redis": "ok" if redis_ok else "error",
             # Reported but not a 503: the web tier still serves while the worker restarts
